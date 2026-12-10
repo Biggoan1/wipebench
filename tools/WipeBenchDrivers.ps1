@@ -74,8 +74,8 @@ param(
     [switch]$Force,
     # -Action Generic: which makers get a fallback pack (.generic\<Maker>), and whether to
     # skip the always-applied .generic\Common tier.
-    [ValidateSet('Microsoft', 'Panasonic')]
-    [string[]]$GenericMakers = @('Microsoft'),
+    [ValidateSet('Microsoft', 'Panasonic', 'Dell')]
+    [string[]]$GenericMakers = @('Microsoft', 'Panasonic', 'Dell'),
     [switch]$NoCommon,
     # -Action Generic keeps graphics/audio/camera/NPU/WWAN out of the fallback tiers by default
     # (Windows Update installs those after first boot; they are ~75% of the bytes). -GenericFull
@@ -1396,7 +1396,11 @@ switch ($Action) {
         $makerPatterns = @{
             Microsoft = @('Surface_*')
             Panasonic = @('CF*', 'FZ*')
+            # Dell = every pack that is not one of the above (Latitude, OptiPlex, Precision,
+            # Dell Pro ...; several Dell folder names do not even start with a Dell brand).
+            Dell      = @('*')
         }
+        $notDell = @('Surface_*', 'CF*', 'FZ*')
         foreach ($m in $GenericMakers) {
             if (-not $makerPatterns.ContainsKey($m)) { throw "Unknown -GenericMakers '$m' (known: $($makerPatterns.Keys -join ', '))" }
         }
@@ -1436,8 +1440,9 @@ switch ($Action) {
         # their own model packs too, but here one failure turns the whole tier's DISM exit
         # code non-zero and the stick reports "DISM failed". Verified by an offline
         # /Add-Driver test, 2026-12-10.
-        #   RtsUerSDOMs - Realtek USB SD reader, Win10 1809-2004 builds (Surface Pro 6/7/7+)
-        $knownBad = '^(rtsuersdoms)\.inf$'
+        #   RtsUerSDOMs, RtsUer - Realtek USB SD reader, Win10 1809-2004 builds (Surface Pro 6/7/7+, Dell)
+        #   WDTKernel   - Dell watchdog timer 1.2/1.3 (older OptiPlex/Precision packs)
+        $knownBad = '^(rtsuersdoms|rtsuer|wdtkernel)\.inf$'
         $all = @($all | Where-Object { $_.Name -notmatch $knownBad })
         Say ("  {0} usable x64 INFs (firmware and non-x64 dropped) in {1:N0}s" -f $all.Count, $sw.Elapsed.TotalSeconds) Gray
 
@@ -1519,6 +1524,7 @@ switch ($Action) {
         foreach ($m in $GenericMakers) {
             $pats = $makerPatterns[$m]
             $src = @($packDirs | Where-Object { $n = $_.Name; @($pats | Where-Object { $n -like $_ }).Count -gt 0 } | Select-Object -ExpandProperty Name)
+            if ($m -eq 'Dell') { $src = @($src | Where-Object { $n = $_; @($notDell | Where-Object { $n -like $_ }).Count -eq 0 }) }
             if (-not $src) { Say "  $m : no source packs ($($pats -join ', ')) - skipped" Yellow; continue }
             $infs = @($all | Where-Object { $src -contains $_.Pack })
             $units = @(Get-Units $infs | Sort-Object Key -Unique)
