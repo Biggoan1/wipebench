@@ -268,6 +268,14 @@ if (-not $SkipPayload -and $mf.payload_dir -and (Test-Path $payDir)) {
     if ($SkipDrivers) { $xd += @("/XD", (Join-Path $payDir "Drivers")); Say "  -SkipDrivers: leaving the Drivers tree behind" Yellow }
     # The personal folder (unattend.xml, Install-Apps.ps1, provisioning bits) belongs on
     # its owner's sticks, not on the 30 production ones. Opt IN with -IncludeCustom.
+    # Refresh the generic fallback driver packs (.generic\) before they are copied, if any
+    # pack changed since they were built. A failure here must not stop the build.
+    $wbd = Join-Path $PSScriptRoot 'WipeBenchDrivers.ps1'
+    $payDrivers = Join-Path $payDir 'Drivers'
+    if (-not $SkipDrivers -and (Test-Path $wbd) -and (Test-Path $payDrivers)) {
+        try { & $wbd -Action Generic -DriversRoot $payDrivers -IfStale }
+        catch { Say "  generic driver packs not refreshed: $_" Yellow }
+    }
     $customPath = Join-Path $payDir $CustomFolder
     if (Test-Path $customPath) {
         if ($IncludeCustom) { Say "  -IncludeCustom: $CustomFolder\ will be copied (personal stick)" Gray }

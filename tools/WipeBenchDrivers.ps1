@@ -80,7 +80,10 @@ param(
     # -Action Generic keeps graphics/audio/camera/NPU/WWAN out of the fallback tiers by default
     # (Windows Update installs those after first boot; they are ~75% of the bytes). -GenericFull
     # keeps everything except firmware.
-    [switch]$GenericFull
+    [switch]$GenericFull,
+    # -Action Generic: do nothing if .generic\ is already current (no pack added, removed or
+    # re-imported since it was built). Download, SyncStick and the stick builder call this.
+    [switch]$IfStale
 )
 
 $ErrorActionPreference = 'Stop'
@@ -1393,6 +1396,32 @@ switch ($Action) {
         # SyncStick and the stick builder still copy them. Re-run after any Download/Update.
         $genRoot = Join-Path $DriversRoot ".generic"
         $staging = Join-Path $DriversRoot ".generic.new"
+        if ($IfStale) {
+            # Current = built after every pack's last import, from the same set of packs.
+            $why = $null
+            $gj = Join-Path $genRoot 'generic.json'
+            $nowPacks = @(Get-ChildItem $DriversRoot -Directory |
+                Where-Object { $_.Name -notlike ".*" -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+            if (-not (Test-Path $gj)) { $why = 'never built' }
+            else {
+                try {
+                    $old = Get-Content $gj -Raw | ConvertFrom-Json
+                    $built = ([datetime]$old.built_utc).ToUniversalTime()
+                    $was = @($old.all_packs | Sort-Object)
+                    $is = @($nowPacks.Name | Sort-Object)
+                    if (-not $was -or (Compare-Object $was $is)) { $why = 'the set of packs changed' }
+                    else {
+                        $newest = ($nowPacks | ForEach-Object {
+                            $j = Join-Path $_.FullName '.wipebench.json'
+                            if (Test-Path $j) { (Get-Item $j).LastWriteTimeUtc } else { $_.LastWriteTimeUtc }
+                        } | Measure-Object -Maximum).Maximum
+                        if ($newest -gt $built) { $why = 'a pack was updated since the last build' }
+                    }
+                } catch { $why = "generic.json unreadable ($_)" }
+            }
+            if (-not $why) { Say "Generic driver packs are current - nothing to rebuild." DarkGray; break }
+            Say "Rebuilding generic driver packs: $why." Cyan
+        }
         $makerPatterns = @{
             Microsoft = @('Surface_*')
             Panasonic = @('CF*', 'FZ*')
@@ -1501,6 +1530,7 @@ switch ($Action) {
         $manifest = [ordered]@{
             note      = "Fallback driver tiers built by WipeBenchDrivers.ps1 -Action Generic. Do not edit by hand - rebuild."
             built_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            all_packs = @($packDirs.Name | Sort-Object)
             tiers     = [ordered]@{}
         }
 
@@ -1549,6 +1579,8 @@ switch ($Action) {
         # NTFS payload partition, so it can never target a random USB drive.
         $master = $DriversRoot
         if (-not (Test-Path $master)) { throw "Master repository '$master' not found." }
+        # The sticks get .generic\ with everything else - make sure it reflects the packs first.
+        if (-not $WhatIfOnly) { & $PSCommandPath -Action Generic -DriversRoot $master -IfStale }
         $masterBytes = (Get-ChildItem $master -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Sum Length).Sum
         Say ("`nMaster repository: {0}  ({1:N1} GB, {2} packs)" -f $master, ($masterBytes / 1GB),
             @(Get-ChildItem $master -Directory | Where-Object { $_.Name -notlike ".*" }).Count) Cyan
@@ -1619,6 +1651,12 @@ switch ($Action) {
             else { Say "  NOTE: no sku-index.json in the master - run -Action Index first" Yellow }
         }
     }
+}
+# New or re-imported packs change what the generic fallback should hold - keep it in step
+# so nobody has to remember. -IfStale makes this a no-op when nothing was imported.
+if ($Action -in 'Download', 'Add' -and -not $WhatIfOnly) {
+    Say "`nChecking the generic fallback packs ..." Cyan
+    & $PSCommandPath -Action Generic -DriversRoot $DriversRoot -IfStale
 }
 }
 finally {
