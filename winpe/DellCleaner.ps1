@@ -5,7 +5,7 @@ $Manufacturer = (Get-CimInstance -ClassName Win32_ComputerSystem).Manufacturer
 # ---- CONFIG: where your driver packs live on the USB ----
 # Example layout:
 #   R:\Drivers\Precision_5570\
-#   R:\Drivers\Common\
+#   R:\Drivers\.generic\Common\  + .generic\<Maker>\  (WipeBenchDrivers.ps1 -Action Generic)
 $Global:DriversRoot = "R:\Drivers"
 
 
@@ -328,6 +328,31 @@ function Add-DellModelDrivers {
         }
     }
 
+    # Generic fallback: no model pack matched, so use the maker's generic pack - the union of
+    # every pack of that maker, built by WipeBenchDrivers.ps1 -Action Generic. It carries far
+    # more than this machine needs, which is harmless: Windows installs only the drivers whose
+    # hardware IDs match. This is what lets a model nobody has packaged still get a working
+    # keyboard, touch and network.
+    if (-not $modelDriverPath) {
+        $maker = switch -Wildcard ([string]$cs.Manufacturer) {
+            'Microsoft*' { 'Microsoft' }
+            'Panasonic*' { 'Panasonic' }
+            'Dell*'      { 'Dell' }
+            default      { $null }
+        }
+        if ($maker) {
+            foreach ($root in $script:SearchRoots) {
+                $gen = Join-Path $root ".generic\$maker"
+                if (Test-Path $gen) {
+                    $modelDriverPath = $gen
+                    $resolvedBy = "GENERIC $maker fallback (no model pack for '$rawModel')"
+                    Write-Host "No model pack - using the generic $maker pack: $gen" -ForegroundColor Yellow
+                    break
+                }
+            }
+        }
+    }
+
     if (-not $modelDriverPath) {
         Write-Host "No driver pack for this machine (SKU '$sku', model folder '$safeModel')." -ForegroundColor Yellow
         foreach ($root in $script:SearchRoots) {
@@ -350,11 +375,23 @@ function Add-DellModelDrivers {
         }
     }
 
-    # Optional "Common" driver pack
-    $commonPath = Join-Path $DriversRoot "Common"
-    if (Test-Path $commonPath) {
+    # Common tier: network (Wi-Fi/Ethernet/WWAN), Intel Serial IO (keyboard/touchpad buses)
+    # and Intel RST/VMD storage, applied to EVERY machine on top of its model pack so a box
+    # can always get online and be typed on. .generic\Common is built by
+    # WipeBenchDrivers.ps1 -Action Generic; a hand-made Drivers\Common is still honoured.
+    $commonPaths = @()
+    foreach ($root in $script:SearchRoots) {
+        $g = Join-Path $root ".generic\Common"
+        if (Test-Path $g) { $commonPaths += $g; break }
+    }
+    $legacyCommon = Join-Path $DriversRoot "Common"
+    if (Test-Path $legacyCommon) { $commonPaths += $legacyCommon }
+    if (-not $commonPaths) {
+        Write-Host "No common driver tier found; skipping common drivers." -ForegroundColor DarkGray
+    }
+    foreach ($commonPath in $commonPaths) {
         Write-Host ""
-        Write-Host "Applying 'Common' driver pack from '$commonPath'..." -ForegroundColor Cyan
+        Write-Host "Applying common drivers from '$commonPath'..." -ForegroundColor Cyan
         $imageRoot = $OfflineWindows.TrimEnd('\')
         $args = "/Image:`"$imageRoot`" /Add-Driver /Driver:`"$commonPath`" /Recurse /ForceUnsigned"
         $proc = Start-Process -FilePath dism.exe -ArgumentList $args -Wait -NoNewWindow -PassThru
@@ -362,11 +399,8 @@ function Add-DellModelDrivers {
             Write-Host "Common driver injection completed successfully." -ForegroundColor Green
         }
         else {
-            Write-Host "DISM failed for Common drivers with exit code $($proc.ExitCode)." -ForegroundColor Red
+            Write-Host "DISM failed for common drivers ($commonPath) with exit code $($proc.ExitCode)." -ForegroundColor Red
         }
-    }
-    else {
-        Write-Host "No 'Common' driver folder found; skipping common drivers." -ForegroundColor DarkGray
     }
 
     Write-Host "=== Driver deployment stage complete ===" -ForegroundColor Cyan
@@ -503,7 +537,7 @@ function GoMore {
             Write-Host "Installing Windows 11" -ForegroundColor Yellow
             Start-Process dism -ArgumentList "/Apply-Image /ImageFile:R:\Sources\install.wim /Index:1 /ApplyDir:C:\" -Wait -NoNewWindow
             if ($Manufacturer -like "Microsoft*") { Add-DellModelDrivers -DriversRoot R:\Drivers}
-            else { Add-DellModelDrivers -OfflineWindows -DriversRoot R:\Drivers }
+            else { Add-DellModelDrivers -DriversRoot R:\Drivers }
             Write-Host "Configuring boot things." -ForegroundColor Yellow
             bcdboot C:\Windows /s S: /f UEFI
             # Stage optional custom provisioning if D:\CustomJohn is present.
