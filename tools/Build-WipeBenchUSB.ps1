@@ -39,6 +39,10 @@ param(
     [switch]$SelfPartition,
     [switch]$SkipPayload,
     [switch]$SkipDrivers,
+    # LIGHT STICK: copy only the generic fallback drivers (Drivers\.generic, ~8 GB) instead of
+    # every model pack (~280 GB). Every machine then reimages with Common + its maker's generic
+    # pack, and Windows Update supplies graphics/audio/camera once it is online.
+    [switch]$GenericDriversOnly,
     [switch]$IncludeCustom,                  # personal extras - off by default (see below)
     [string]$CustomFolder = "CustomJohn",
     [string]$Variant = "",                   # e.g. "outside": reads wipebench-image.outside.json (a second Linux image, same winpe/payload)
@@ -234,6 +238,7 @@ function Write-StickManifest {
             sku_entries     = $skus
             catalog_version = $cat
             skip_drivers    = [bool]$SkipDrivers
+            generic_only    = [bool]$GenericDriversOnly
             skip_payload    = [bool]$SkipPayload
             custom_included = [bool]$IncludeCustom
         } | ConvertTo-Json -Depth 4) | Set-Content $lock -Encoding ASCII
@@ -266,16 +271,34 @@ if (-not $SkipPayload -and $mf.payload_dir -and (Test-Path $payDir)) {
     # which is what you want for a quick test build.
     $xd = @()
     if ($SkipDrivers) { $xd += @("/XD", (Join-Path $payDir "Drivers")); Say "  -SkipDrivers: leaving the Drivers tree behind" Yellow }
+    elseif ($GenericDriversOnly) { $xd += @("/XD", (Join-Path $payDir "Drivers")); Say "  -GenericDriversOnly: light stick - model packs left behind, generic packs only" Cyan }
     # The personal folder (unattend.xml, Install-Apps.ps1, provisioning bits) belongs on
     # its owner's sticks, not on the 30 production ones. Opt IN with -IncludeCustom.
+    # Refresh the generic fallback driver packs (.generic\) before they are copied, if any
+    # pack changed since they were built. A failure here must not stop the build.
+    $wbd = Join-Path $PSScriptRoot 'WipeBenchDrivers.ps1'
+    $payDrivers = Join-Path $payDir 'Drivers'
+    if (-not $SkipDrivers -and (Test-Path $wbd) -and (Test-Path $payDrivers)) {
+        try { & $wbd -Action Generic -DriversRoot $payDrivers -IfStale }
+        catch { Say "  generic driver packs not refreshed: $_" Yellow }
+    }
     $customPath = Join-Path $payDir $CustomFolder
     if (Test-Path $customPath) {
         if ($IncludeCustom) { Say "  -IncludeCustom: $CustomFolder\ will be copied (personal stick)" Gray }
         else { $xd += @("/XD", $customPath); Say "  $CustomFolder\ excluded (pass -IncludeCustom for your own stick)" Gray }
     }
     robocopy $payDir "${payLetter}:\" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP @xd | Out-Null
+    if ($GenericDriversOnly -and -not $SkipDrivers) {
+        $gen = Join-Path $payDrivers '.generic'
+        if (Test-Path $gen) {
+            robocopy $gen "${payLetter}:\Drivers\.generic" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed copying the generic driver packs ($LASTEXITCODE)" }
+            Say "  generic driver packs copied (Common + per maker)" Green
+        }
+        else { Say "  NO generic driver packs in $payDrivers - run WipeBenchDrivers.ps1 -Action Generic. This stick gets NO drivers." Red }
+    }
     $copied = [math]::Round((Get-ChildItem "${payLetter}:\" -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Sum Length).Sum / 1GB, 1)
-    Say "  $copied GB copied$(if ($SkipDrivers) { ' (no drivers)' })" Green
+    Say "  $copied GB copied$(if ($SkipDrivers) { ' (no drivers)' } elseif ($GenericDriversOnly) { ' (light stick: generic drivers only)' })" Green
     if ($SkipDrivers) { Say "  add them later: .\WipeBenchDrivers.ps1 -Action Sync -DriversRoot ${payLetter}:\Drivers" Gray }
 } elseif ($SkipPayload) {
     Say "  -SkipPayload: copy install.wim + Drivers\ to ${payLetter}:\ yourself" Yellow

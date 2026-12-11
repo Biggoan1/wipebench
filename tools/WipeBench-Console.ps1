@@ -431,6 +431,9 @@ $chkSkipDrivers.Text = "Skip drivers (copy install.wim only - fast test build)";
 $chkIncludeCustom = New-Object Windows.Forms.CheckBox
 $chkIncludeCustom.Text = "Include CustomJohn (my personal stick)"; $chkIncludeCustom.Location = '300,292'; $chkIncludeCustom.AutoSize = $true
 
+$chkGenericOnly = New-Object Windows.Forms.CheckBox
+$chkGenericOnly.Text = "Generic drivers only (light stick)"; $chkGenericOnly.Location = '620,292'; $chkGenericOnly.AutoSize = $true
+
 $chkIncludePayload = New-Object Windows.Forms.CheckBox
 $chkIncludePayload.Text = "Capture payload too (~150 GB, slow)"; $chkIncludePayload.Location = '120,292'; $chkIncludePayload.AutoSize = $true
 
@@ -463,6 +466,7 @@ $btnBuild.Add_Click({
     $a = @{ DiskNumber = $d.Number; ImageRoot = $txtImage.Text; Force = [switch]::Present }
     if ($chkSkipPayload.Checked) { $a['SkipPayload'] = [switch]::Present }
     if ($chkSkipDrivers.Checked) { $a['SkipDrivers'] = [switch]::Present }
+    elseif ($chkGenericOnly.Checked) { $a['GenericDriversOnly'] = [switch]::Present }
     if ($chkIncludeCustom.Checked) { $a['IncludeCustom'] = [switch]::Present }
     if ($cmbVariant.SelectedItem -and $cmbVariant.SelectedItem -ne 'standard') { $a['Variant'] = [string]$cmbVariant.SelectedItem }
     $script:onDone = { Update-Disks }
@@ -470,13 +474,13 @@ $btnBuild.Add_Click({
 })
 
 $tabBuild.Controls.AddRange(@($lblDisks, $diskGrid, $lblImage, $txtImage, $btnBrowse, $lblImageInfo, $lblVariant, $cmbVariant,
-        $chkSkipPayload, $chkSkipDrivers, $chkIncludeCustom, $chkIncludePayload, $btnRefreshDisks, $btnCapture, $btnBuild))
+        $chkSkipPayload, $chkSkipDrivers, $chkIncludeCustom, $chkGenericOnly, $chkIncludePayload, $btnRefreshDisks, $btnCapture, $btnBuild))
 
 # ============================================================== DRIVERS tab ==
 $lblDrv = New-Object Windows.Forms.Label
 $lblDrv.Text = "Driver repository:"; $lblDrv.Location = '10,12'; $lblDrv.AutoSize = $true
 $txtDrv = New-Object Windows.Forms.TextBox
-$txtDrv.Location = '120,9'; $txtDrv.Width = 620; $txtDrv.Text = $DriversRoot
+$txtDrv.Location = '120,9'; $txtDrv.Width = 470; $txtDrv.Text = $DriversRoot
 $btnDrvBrowse = New-Object Windows.Forms.Button
 $btnDrvBrowse.Text = "Browse..."; $btnDrvBrowse.Location = '750,7'; $btnDrvBrowse.Width = 90
 $btnDrvBrowse.Add_Click({
@@ -510,6 +514,13 @@ $btnSyncStick.Add_Click({
             Start-Tool -ToolName "WipeBenchDrivers.ps1" -ToolArgs @{ Action = 'SyncStick'; DriversRoot = $txtDrv.Text } -What "Mirror drivers onto attached stick(s)"
         }
     }
+})
+
+$btnGeneric = New-Object Windows.Forms.Button
+$btnGeneric.Text = "Rebuild generic packs"; $btnGeneric.Location = '600,7'; $btnGeneric.Width = 140
+$btnGeneric.Add_Click({
+    # Normally automatic (after downloads, before stick updates and builds). This forces it.
+    Start-Tool -ToolName "WipeBenchDrivers.ps1" -ToolArgs @{ Action = 'Generic'; DriversRoot = $txtDrv.Text } -What "Rebuild generic fallback driver packs"
 })
 
 $btnThisPc = New-Object Windows.Forms.Button
@@ -799,7 +810,7 @@ Both download buttons do the same work - they differ only in where the list come
 Packs are filed under the folder name WinPE derives from the machine's WMI model string. Dell's catalog name is often different (it calls "Dell Pro Max 16 Premium MA16250" just "MA16250"), which is why SKU matching exists.
 "@
 
-$tabDrv.Controls.AddRange(@($chkTempExcl, $chkForce, $lblDrv, $txtDrv, $btnDrvBrowse, $btnAudit, $btnCatalog, $btnUpdate, $btnThisPc,
+$tabDrv.Controls.AddRange(@($btnGeneric, $chkTempExcl, $chkForce, $lblDrv, $txtDrv, $btnDrvBrowse, $btnAudit, $btnCatalog, $btnUpdate, $btnThisPc,
         $btnSyncStick, $lblSearch, $txtSearch, $cmbOs, $btnSearch, $btnDownload,
         $lblPick, $lstModels, $lblOwned, $btnLoadModels, $btnDownloadSel, $chkOwnedOnly, $btnSelMissing, $btnSelFile, $btnSelNone, $noteDrv))
 

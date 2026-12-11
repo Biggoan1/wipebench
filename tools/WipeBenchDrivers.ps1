@@ -21,6 +21,8 @@
     Normalize rename folders that don't match the transform, and flatten Dell's
               nested pack layout so DISM /Recurse actually finds the .inf files.
     Report     a coverage table you can hand to someone.
+    Generic   build the fallback tiers (.generic\Common for every machine, .generic\<Maker>
+              for a model miss) from the packs already here. Re-run after Download/Update.
 
 .EXAMPLE
   .\WipeBenchDrivers.ps1 -Action Audit   -DriversRoot F:\Drivers
@@ -32,7 +34,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Audit', 'Check', 'Add', 'Normalize', 'Report', 'Catalog', 'Search', 'Download', 'Update', 'Alias', 'Rules', 'Index', 'PEDriver', 'SyncStick')]
+    [ValidateSet('Audit', 'Check', 'Add', 'Normalize', 'Report', 'Catalog', 'Search', 'Download', 'Update', 'Alias', 'Rules', 'Index', 'PEDriver', 'SyncStick', 'Generic')]
     [string]$Action = 'Audit',
     # MASTER repository lives on the BUILD MACHINE, not on a stick: with ~30 sticks to
     # maintain you download each pack once here, and every build copies it out. Point
@@ -69,7 +71,19 @@ param(
     [switch]$NoAsrExclusion,
     # Re-download a pack even when the repository already holds the catalog's current
     # version. Without this, Download now skips packs that are already up to date.
-    [switch]$Force
+    [switch]$Force,
+    # -Action Generic: which makers get a fallback pack (.generic\<Maker>), and whether to
+    # skip the always-applied .generic\Common tier.
+    [ValidateSet('Microsoft', 'Panasonic', 'Dell')]
+    [string[]]$GenericMakers = @('Microsoft', 'Panasonic', 'Dell'),
+    [switch]$NoCommon,
+    # -Action Generic keeps graphics/audio/camera/NPU/WWAN out of the fallback tiers by default
+    # (Windows Update installs those after first boot; they are ~75% of the bytes). -GenericFull
+    # keeps everything except firmware.
+    [switch]$GenericFull,
+    # -Action Generic: do nothing if .generic\ is already current (no pack added, removed or
+    # re-imported since it was built). Download, SyncStick and the stick builder call this.
+    [switch]$IfStale
 )
 
 $ErrorActionPreference = 'Stop'
@@ -1365,12 +1379,208 @@ switch ($Action) {
         }
     }
 
+    'Generic' {
+        # Build the FALLBACK driver tiers from the packs already in the repository, so nobody
+        # has to hand-maintain them:
+        #
+        #   .generic\Common       applied to EVERY machine at reimage. Network (Wi-Fi, Ethernet,
+        #                         WWAN), Intel Serial IO (I2C/GPIO/UART - keyboards, touchpads,
+        #                         the Surface Type Cover bus) and Intel RST/VMD storage, taken
+        #                         from every pack, newest version of each INF.
+        #   .generic\<Maker>      used when a machine of that maker matches NO model pack.
+        #                         Union of that maker's packs, firmware dropped, identical
+        #                         driver packages stored once. Distinct versions are KEPT: a
+        #                         newer INF can drop the hardware IDs older models need.
+        #
+        # The dot prefix keeps both out of Audit/Index/Check (they are not model packs), while
+        # SyncStick and the stick builder still copy them. Re-run after any Download/Update.
+        $genRoot = Join-Path $DriversRoot ".generic"
+        $staging = Join-Path $DriversRoot ".generic.new"
+        if ($IfStale) {
+            # Current = built after every pack's last import, from the same set of packs.
+            $why = $null
+            $gj = Join-Path $genRoot 'generic.json'
+            $nowPacks = @(Get-ChildItem $DriversRoot -Directory |
+                Where-Object { $_.Name -notlike ".*" -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+            if (-not (Test-Path $gj)) { $why = 'never built' }
+            else {
+                try {
+                    $old = Get-Content $gj -Raw | ConvertFrom-Json
+                    $built = ([datetime]$old.built_utc).ToUniversalTime()
+                    $was = @($old.all_packs | Sort-Object)
+                    $is = @($nowPacks.Name | Sort-Object)
+                    if (-not $was -or (Compare-Object $was $is)) { $why = 'the set of packs changed' }
+                    else {
+                        $newest = ($nowPacks | ForEach-Object {
+                            $j = Join-Path $_.FullName '.wipebench.json'
+                            if (Test-Path $j) { (Get-Item $j).LastWriteTimeUtc } else { $_.LastWriteTimeUtc }
+                        } | Measure-Object -Maximum).Maximum
+                        if ($newest -gt $built) { $why = 'a pack was updated since the last build' }
+                    }
+                } catch { $why = "generic.json unreadable ($_)" }
+            }
+            if (-not $why) { Say "Generic driver packs are current - nothing to rebuild." DarkGray; break }
+            Say "Rebuilding generic driver packs: $why." Cyan
+        }
+        $makerPatterns = @{
+            Microsoft = @('Surface_*')
+            Panasonic = @('CF*', 'FZ*')
+            # Dell = every pack that is not one of the above (Latitude, OptiPlex, Precision,
+            # Dell Pro ...; several Dell folder names do not even start with a Dell brand).
+            Dell      = @('*')
+        }
+        $notDell = @('Surface_*', 'CF*', 'FZ*')
+        foreach ($m in $GenericMakers) {
+            if (-not $makerPatterns.ContainsKey($m)) { throw "Unknown -GenericMakers '$m' (known: $($makerPatterns.Keys -join ', '))" }
+        }
+
+        # ---- read every INF once ----------------------------------------------------
+        function Read-InfFacts([IO.FileInfo]$f) {
+            # ReadAllText honours the BOM, which matters: many INFs are UTF-16.
+            try { $t = [IO.File]::ReadAllText($f.FullName) } catch { return $null }
+            $cls = ''; $ver = [version]'0.0'
+            $m = [regex]::Match($t, '(?im)^\s*Class\s*=\s*"?([A-Za-z0-9_]+)')
+            if ($m.Success) { $cls = $m.Groups[1].Value }
+            $m = [regex]::Match($t, '(?im)^\s*DriverVer\s*=\s*[^,\r\n]*,\s*([0-9]+(\.[0-9]+){1,3})')
+            if ($m.Success) { [void][version]::TryParse($m.Groups[1].Value, [ref]$ver) }
+            # Architecture comes from the [Manufacturer] decorations. Undecorated = any arch.
+            $arch = 'any'
+            $m = [regex]::Match($t, '(?ims)^\s*\[Manufacturer\]\s*$(.*?)^\s*\[')
+            if ($m.Success) {
+                $sec = $m.Groups[1].Value.ToLower()
+                if ($sec -match 'ntamd64') { $arch = 'x64' }
+                elseif ($sec -match 'ntarm64|ntx86|ntia64') { $arch = 'other' }
+            }
+            [pscustomobject]@{ Name = $f.Name.ToLower(); Class = $cls; Ver = $ver; Arch = $arch; Dir = $f.DirectoryName; Path = $f.FullName }
+        }
+
+        $packDirs = @(Get-ChildItem $DriversRoot -Directory |
+            Where-Object { $_.Name -notlike ".*" -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+        Say "`nReading INFs in $($packDirs.Count) packs ..." Cyan
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $all = foreach ($p in $packDirs) {
+            foreach ($f in (Get-ChildItem $p.FullName -Recurse -Filter *.inf -File -ErrorAction SilentlyContinue)) {
+                $r = Read-InfFacts $f
+                if ($r) { $r | Add-Member -NotePropertyName Pack -NotePropertyValue $p.Name -PassThru }
+            }
+        }
+        $all = @($all | Where-Object { $_.Arch -ne 'other' -and $_.Class -ne 'Firmware' })
+        # Known-bad: packages DISM refuses to stage into an offline Win11 image. They fail in
+        # their own model packs too, but here one failure turns the whole tier's DISM exit
+        # code non-zero and the stick reports "DISM failed". Verified by an offline
+        # /Add-Driver test, 2026-12-10.
+        #   RtsUerSDOMs, RtsUer - Realtek USB SD reader, Win10 1809-2004 builds (Surface Pro 6/7/7+, Dell)
+        #   WDTKernel   - Dell watchdog timer 1.2/1.3 (older OptiPlex/Precision packs)
+        $knownBad = '^(rtsuersdoms|rtsuer|wdtkernel)\.inf$'
+        $all = @($all | Where-Object { $_.Name -notmatch $knownBad })
+        Say ("  {0} usable x64 INFs (firmware and non-x64 dropped) in {1:N0}s" -f $all.Count, $sw.Elapsed.TotalSeconds) Gray
+
+        # LEAN (default): the fallback tiers exist to get a machine booted, typed on, touched
+        # and online. Graphics, audio, camera, NPU and cellular are big (graphics alone is
+        # ~3.5 GB across the Surface packs), not needed for any of that, and Windows Update
+        # installs them after first boot - Windows runs fine on its basic display/audio
+        # drivers meanwhile. A whole driver DIRECTORY goes if any INF in it is excluded.
+        $leanClass = @('Display', 'Camera', 'ComputeAccelerator', 'MEDIA', 'AudioProcessingObject', 'SoftwareComponent')
+        $leanName = '^(iigd|igcc|igfx|intcsst|intcoed|intcsdw|intcusb|intcaudio|intcdaud|iacamera|iaisp|iactrllogic|ivd|npu|detectionverification|wwan|qcmbb|dlcdcncm|mbb)'
+        if (-not $GenericFull) {
+            $badDirs = @{}
+            foreach ($r in $all) { if ($leanClass -contains $r.Class -or $r.Name -match $leanName) { $badDirs[$r.Dir] = $true } }
+            $before = $all.Count
+            $all = @($all | Where-Object { -not $badDirs.ContainsKey($_.Dir) })
+            Say ("  lean: {0} INFs of graphics/audio/camera/NPU/cellular left to Windows Update (-GenericFull keeps them)" -f ($before - $all.Count)) Gray
+        }
+
+        # A "unit" is an INF's directory: that is what DISM needs together (the INF plus the
+        # .sys/.cat it names). A unit nested inside another unit of the same pack is already
+        # carried by its parent, so it is skipped.
+        function Get-Units($infs) {
+            $byDir = $infs | Group-Object Dir
+            $dirs = @($byDir | ForEach-Object { $_.Name } | Sort-Object Length)
+            $units = @()
+            foreach ($g in $byDir) {
+                $d = $g.Name
+                $parent = $dirs | Where-Object { $_.Length -lt $d.Length -and $d.StartsWith($_ + '\', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+                if ($parent) { continue }
+                $under = @($infs | Where-Object { $_.Dir -eq $d -or $_.Dir.StartsWith($d + '\', [StringComparison]::OrdinalIgnoreCase) })
+                $units += [pscustomobject]@{
+                    Dir  = $d
+                    Infs = $under
+                    Key  = (($under | ForEach-Object { "$($_.Name)|$($_.Ver)" } | Sort-Object -Unique) -join ';')
+                    Top  = ($under | Sort-Object Ver -Descending | Select-Object -First 1)
+                }
+            }
+            $units
+        }
+        function Copy-Units($units, [string]$dest) {
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            $used = @{}
+            foreach ($u in $units) {
+                $base = ([IO.Path]::GetFileNameWithoutExtension($u.Top.Name) + '_' + $u.Top.Ver) -replace '[^A-Za-z0-9\.\-_]+', '_'
+                $name = $base; $i = 1
+                while ($used.ContainsKey($name)) { $i++; $name = "${base}_$i" }
+                $used[$name] = $true
+                & robocopy.exe $u.Dir (Join-Path $dest $name) /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+                if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE) copying $($u.Dir)" }
+            }
+        }
+        function Get-DirMB([string]$p) { [math]::Round(((Get-ChildItem $p -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Sum Length).Sum) / 1MB) }
+
+        if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $staging | Out-Null
+        $manifest = [ordered]@{
+            note      = "Fallback driver tiers built by WipeBenchDrivers.ps1 -Action Generic. Do not edit by hand - rebuild."
+            built_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            all_packs = @($packDirs.Name | Sort-Object)
+            tiers     = [ordered]@{}
+        }
+
+        # ---- Common -----------------------------------------------------------------
+        if (-not $NoCommon) {
+            $commonInfs = @($all | Where-Object {
+                $_.Class -eq 'Net' -or $_.Name -like 'ialpss*' -or $_.Name -like 'iastor*'
+            })
+            # Newest version per INF name. These Intel/Realtek/Qualcomm INFs are named per
+            # chip generation (netwtw08, netwtw14, ialpss2_i2c_adl ...), so "newest per name"
+            # keeps every generation and drops only superseded builds of the same one.
+            $pick = $commonInfs | Group-Object Name | ForEach-Object { $_.Group | Sort-Object Ver -Descending | Select-Object -First 1 }
+            $units = @(Get-Units $pick | Sort-Object Key -Unique)
+            Copy-Units $units (Join-Path $staging 'Common')
+            $mb = Get-DirMB (Join-Path $staging 'Common')
+            Say ("  Common      : {0} driver packages, {1:N0} MB" -f $units.Count, $mb) Green
+            $manifest.tiers['Common'] = [ordered]@{ packages = $units.Count; size_mb = $mb; rule = "Class=Net, ialpss*, iastor*; newest per INF name; all packs"; lean = (-not $GenericFull) }
+        }
+
+        # ---- per maker --------------------------------------------------------------
+        foreach ($m in $GenericMakers) {
+            $pats = $makerPatterns[$m]
+            $src = @($packDirs | Where-Object { $n = $_.Name; @($pats | Where-Object { $n -like $_ }).Count -gt 0 } | Select-Object -ExpandProperty Name)
+            if ($m -eq 'Dell') { $src = @($src | Where-Object { $n = $_; @($notDell | Where-Object { $n -like $_ }).Count -eq 0 }) }
+            if (-not $src) { Say "  $m : no source packs ($($pats -join ', ')) - skipped" Yellow; continue }
+            $infs = @($all | Where-Object { $src -contains $_.Pack })
+            $units = @(Get-Units $infs | Sort-Object Key -Unique)
+            Copy-Units $units (Join-Path $staging $m)
+            $mb = Get-DirMB (Join-Path $staging $m)
+            $srcMB = ($src | ForEach-Object { Get-DirMB (Join-Path $DriversRoot $_) } | Measure-Object -Sum).Sum
+            Say ("  {0,-11} : {1} driver packages from {2} packs, {3:N0} MB (sources {4:N0} MB)" -f $m, $units.Count, $src.Count, $mb, $srcMB) Green
+            $manifest.tiers[$m] = [ordered]@{ packages = $units.Count; size_mb = $mb; source_packs = $src; rule = "union of the maker's packs, firmware dropped, identical packages once, distinct versions kept"; lean = (-not $GenericFull) }
+        }
+
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $staging 'generic.json') -Encoding UTF8
+        if ($WhatIfOnly) { Say "`n(WhatIf) built in $staging - not swapped in." Yellow; break }
+        if (Test-Path $genRoot) { Remove-Item $genRoot -Recurse -Force }
+        Rename-Item $staging (Split-Path $genRoot -Leaf)
+        Say ("`nDone in {0:N0}s -> {1}" -f $sw.Elapsed.TotalSeconds, $genRoot) Cyan
+        Say "Push to sticks with: -Action SyncStick   (reimage applies Common always, <Maker> on a model miss)" Gray
+    }
+
     'SyncStick' {
         # Refresh the driver library on attached WipeBench stick(s) from the master repo,
         # without rebuilding the stick. Finds them by the WIPEBENCH_USB.lock marker on an
         # NTFS payload partition, so it can never target a random USB drive.
         $master = $DriversRoot
         if (-not (Test-Path $master)) { throw "Master repository '$master' not found." }
+        # The sticks get .generic\ with everything else - make sure it reflects the packs first.
+        if (-not $WhatIfOnly) { & $PSCommandPath -Action Generic -DriversRoot $master -IfStale }
         $masterBytes = (Get-ChildItem $master -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Sum Length).Sum
         Say ("`nMaster repository: {0}  ({1:N1} GB, {2} packs)" -f $master, ($masterBytes / 1GB),
             @(Get-ChildItem $master -Directory | Where-Object { $_.Name -notlike ".*" }).Count) Cyan
@@ -1441,6 +1651,12 @@ switch ($Action) {
             else { Say "  NOTE: no sku-index.json in the master - run -Action Index first" Yellow }
         }
     }
+}
+# New or re-imported packs change what the generic fallback should hold - keep it in step
+# so nobody has to remember. -IfStale makes this a no-op when nothing was imported.
+if ($Action -in 'Download', 'Add' -and -not $WhatIfOnly) {
+    Say "`nChecking the generic fallback packs ..." Cyan
+    & $PSCommandPath -Action Generic -DriversRoot $DriversRoot -IfStale
 }
 }
 finally {
