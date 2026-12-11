@@ -1396,6 +1396,16 @@ switch ($Action) {
         # SyncStick and the stick builder still copy them. Re-run after any Download/Update.
         $genRoot = Join-Path $DriversRoot ".generic"
         $staging = Join-Path $DriversRoot ".generic.new"
+        # A LIGHT image set (or a light stick) carries .generic\ but no model packs. Rebuilding
+        # there would produce EMPTY tiers and replace good generic packs with nothing - so with
+        # no model packs present, keep what is there and stop.
+        $anyPacks = @(Get-ChildItem $DriversRoot -Directory |
+            Where-Object { $_.Name -notlike ".*" -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+        if ($anyPacks.Count -eq 0) {
+            if (Test-Path $genRoot) { Say "No model packs in $DriversRoot - keeping the existing generic packs (they can only be rebuilt where the model packs are)." Yellow }
+            else { Say "No model packs and no generic packs in $DriversRoot - nothing to build." Yellow }
+            break
+        }
         if ($IfStale) {
             # Current = built after every pack's last import, from the same set of packs.
             $why = $null
@@ -1533,9 +1543,26 @@ switch ($Action) {
             all_packs = @($packDirs.Name | Sort-Object)
             tiers     = [ordered]@{}
         }
+        # Never rebuild a tier from FEWER packs than built it last time (a light image set that
+        # gained one pack, a partial library): that would quietly shrink it. Keep the old tier.
+        $prevManifest = $null
+        $pj = Join-Path $genRoot 'generic.json'
+        if (Test-Path $pj) { try { $prevManifest = Get-Content $pj -Raw | ConvertFrom-Json } catch { } }
+        $havePacks = @($packDirs.Name)
+        function Get-MissingSources([string[]]$was) { @($was | Where-Object { $havePacks -notcontains $_ }) }
+        function Copy-PreviousTier([string]$tier, [string]$why) {
+            $prev = Join-Path $genRoot $tier
+            if (-not (Test-Path $prev)) { return $false }
+            & robocopy.exe $prev (Join-Path $staging $tier) /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($prevManifest -and $prevManifest.tiers.$tier) { $manifest.tiers[$tier] = $prevManifest.tiers.$tier }
+            Say ("  {0,-11} : kept the previous tier - {1}" -f $tier, $why) Yellow
+            return $true
+        }
 
         # ---- Common -----------------------------------------------------------------
-        if (-not $NoCommon) {
+        $commonMissing = if ($prevManifest -and $prevManifest.all_packs) { Get-MissingSources @($prevManifest.all_packs) } else { @() }
+        if (-not $NoCommon -and $commonMissing.Count -gt 0 -and (Copy-PreviousTier 'Common' "$($commonMissing.Count) pack(s) it was built from are not here")) { }
+        elseif (-not $NoCommon) {
             $commonInfs = @($all | Where-Object {
                 $_.Class -eq 'Net' -or $_.Name -like 'ialpss*' -or $_.Name -like 'iastor*'
             })
@@ -1555,6 +1582,9 @@ switch ($Action) {
             $pats = $makerPatterns[$m]
             $src = @($packDirs | Where-Object { $n = $_.Name; @($pats | Where-Object { $n -like $_ }).Count -gt 0 } | Select-Object -ExpandProperty Name)
             if ($m -eq 'Dell') { $src = @($src | Where-Object { $n = $_; @($notDell | Where-Object { $n -like $_ }).Count -eq 0 }) }
+            $wasSrc = if ($prevManifest -and $prevManifest.tiers.$m) { @($prevManifest.tiers.$m.source_packs) } else { @() }
+            $missing = Get-MissingSources $wasSrc
+            if ($missing.Count -gt 0 -and (Copy-PreviousTier $m "$($missing.Count) of its $($wasSrc.Count) source packs are not here")) { continue }
             if (-not $src) { Say "  $m : no source packs ($($pats -join ', ')) - skipped" Yellow; continue }
             $infs = @($all | Where-Object { $src -contains $_.Pack })
             $units = @(Get-Units $infs | Sort-Object Key -Unique)
