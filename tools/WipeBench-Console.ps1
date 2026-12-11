@@ -431,6 +431,9 @@ $chkSkipDrivers.Text = "Skip drivers (copy install.wim only - fast test build)";
 $chkIncludeCustom = New-Object Windows.Forms.CheckBox
 $chkIncludeCustom.Text = "Include CustomJohn (my personal stick)"; $chkIncludeCustom.Location = '300,292'; $chkIncludeCustom.AutoSize = $true
 
+$chkGenericOnly = New-Object Windows.Forms.CheckBox
+$chkGenericOnly.Text = "Generic drivers only (light stick)"; $chkGenericOnly.Location = '620,292'; $chkGenericOnly.AutoSize = $true
+
 $chkIncludePayload = New-Object Windows.Forms.CheckBox
 $chkIncludePayload.Text = "Capture payload too (~150 GB, slow)"; $chkIncludePayload.Location = '120,292'; $chkIncludePayload.AutoSize = $true
 
@@ -463,6 +466,7 @@ $btnBuild.Add_Click({
     $a = @{ DiskNumber = $d.Number; ImageRoot = $txtImage.Text; Force = [switch]::Present }
     if ($chkSkipPayload.Checked) { $a['SkipPayload'] = [switch]::Present }
     if ($chkSkipDrivers.Checked) { $a['SkipDrivers'] = [switch]::Present }
+    elseif ($chkGenericOnly.Checked) { $a['GenericDriversOnly'] = [switch]::Present }
     if ($chkIncludeCustom.Checked) { $a['IncludeCustom'] = [switch]::Present }
     if ($cmbVariant.SelectedItem -and $cmbVariant.SelectedItem -ne 'standard') { $a['Variant'] = [string]$cmbVariant.SelectedItem }
     $script:onDone = { Update-Disks }
@@ -470,7 +474,7 @@ $btnBuild.Add_Click({
 })
 
 $tabBuild.Controls.AddRange(@($lblDisks, $diskGrid, $lblImage, $txtImage, $btnBrowse, $lblImageInfo, $lblVariant, $cmbVariant,
-        $chkSkipPayload, $chkSkipDrivers, $chkIncludeCustom, $chkIncludePayload, $btnRefreshDisks, $btnCapture, $btnBuild))
+        $chkSkipPayload, $chkSkipDrivers, $chkIncludeCustom, $chkGenericOnly, $chkIncludePayload, $btnRefreshDisks, $btnCapture, $btnBuild))
 
 # ============================================================== DRIVERS tab ==
 $lblDrv = New-Object Windows.Forms.Label
