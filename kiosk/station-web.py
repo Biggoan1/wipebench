@@ -879,6 +879,32 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       <input type="text" id="cb-ssh-pub" data-osk="1" placeholder="ssh-ed25519 AAAA... user@host" style="width:100%">
     </div>
 
+    <div style="margin-bottom:10px;padding:10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border)">
+      <div style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:6px">Windows Activation Keys (optional — auto-applied by installed edition; blank = use PC's firmware license)</div>
+      <div class="grid2" style="gap:8px">
+        <div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:2px">Windows 11 Pro</div>
+          <input type="text" id="cb-key-pro" data-osk="1" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" style="width:100%;font-family:monospace;font-size:12px">
+        </div>
+        <div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:2px">Windows 11 Pro for Workstations</div>
+          <input type="text" id="cb-key-prows" data-osk="1" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" style="width:100%;font-family:monospace;font-size:12px">
+        </div>
+        <div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:2px">Windows 11 Home</div>
+          <input type="text" id="cb-key-home" data-osk="1" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" style="width:100%;font-family:monospace;font-size:12px">
+        </div>
+        <div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:2px">Windows 11 Enterprise</div>
+          <input type="text" id="cb-key-ent" data-osk="1" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" style="width:100%;font-family:monospace;font-size:12px">
+        </div>
+        <div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:2px">Windows 11 Education</div>
+          <input type="text" id="cb-key-edu" data-osk="1" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" style="width:100%;font-family:monospace;font-size:12px">
+        </div>
+      </div>
+    </div>
+
     <div style="margin-bottom:10px">
       <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Optional Custom PowerShell Snippet (ASCII, PowerShell 5.1)</div>
       <textarea id="cb-custom-ps" data-osk="1" rows="3" placeholder="# Optional extra PowerShell commands run on first logon" style="width:100%;padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font-family:monospace;font-size:12px"></textarea>
@@ -1330,6 +1356,12 @@ async function loadExistingCustom(){
     document.getElementById('cb-tz').value = m.timezone || 'Eastern Standard Time';
     document.getElementById('cb-skip-oobe').checked = m.skip_oobe !== false;
     document.getElementById('cb-ssh-pub').value = m.ssh_pubkey || '';
+    const pk = m.product_keys || {};
+    document.getElementById('cb-key-pro').value = pk.pro || '';
+    document.getElementById('cb-key-prows').value = pk.pro_ws || '';
+    document.getElementById('cb-key-home').value = pk.home || '';
+    document.getElementById('cb-key-ent').value = pk.enterprise || '';
+    document.getElementById('cb-key-edu').value = pk.education || '';
     document.getElementById('cb-custom-ps').value = m.custom_ps || '';
     const wset = new Set(m.winget_apps || []);
     document.querySelectorAll('.cb-wg').forEach(el => { el.checked = wset.has(el.value); });
@@ -1359,6 +1391,13 @@ async function saveCustomPayload(){
     timezone: document.getElementById('cb-tz').value,
     skip_oobe: document.getElementById('cb-skip-oobe').checked,
     ssh_pubkey: document.getElementById('cb-ssh-pub').value.trim(),
+    product_keys: {
+      pro: document.getElementById('cb-key-pro').value.trim(),
+      pro_ws: document.getElementById('cb-key-prows').value.trim(),
+      home: document.getElementById('cb-key-home').value.trim(),
+      enterprise: document.getElementById('cb-key-ent').value.trim(),
+      education: document.getElementById('cb-key-edu').value.trim(),
+    },
     custom_ps: document.getElementById('cb-custom-ps').value,
   };
   if (customEncrypted && !confirm('Overwrite the existing encrypted CustomPayload.tar.gz.enc on this Kiosk?')) return;

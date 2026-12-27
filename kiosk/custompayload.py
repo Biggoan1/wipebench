@@ -153,11 +153,18 @@ def _build_bootstrap_ps1(script_url, wifi_ssid):
     return "\r\n".join(lines) + "\r\n"
 
 
-def _build_install_apps_ps1(winget_ids, ssh_pubkey, custom_ps):
+def _clean_win_key(k):
+    """Sanitize a 25-char Windows product key (letters, digits, dashes only)."""
+    s = re.sub(r"[^A-Za-z0-9\-]", "", _ascii(k).strip()).upper()
+    return s[:29]
+
+
+def _build_install_apps_ps1(winget_ids, ssh_pubkey, custom_ps, product_keys=None):
     ids = [re.sub(r"[^A-Za-z0-9.\-+_]", "", _ascii(x)) for x in (winget_ids or []) if x]
     ids = [x for x in ids if x]
     pub = _ascii(ssh_pubkey).strip()
     cps = _ascii(custom_ps).strip()
+    pkeys = {k: _clean_win_key(v) for k, v in (product_keys or {}).items() if _clean_win_key(v)}
     lines = [
         "# WipeBench Custom Payload Provisioner (PowerShell 5.1, pure ASCII)",
         "$ErrorActionPreference = 'Continue'",
@@ -167,6 +174,39 @@ def _build_install_apps_ps1(winget_ids, ssh_pubkey, custom_ps):
         "function Log($m) { $t = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'; \"$t $m\" | Tee-Object -FilePath $Log -Append }",
         "Log '=== Install-Apps starting ==='",
     ]
+    if pkeys:
+        ed_map = [
+            ("Professional", pkeys.get("pro", "")),
+            ("ProfessionalWorkstation", pkeys.get("pro_ws", "")),
+            ("Core", pkeys.get("home", "")),
+            ("CoreSingleLanguage", pkeys.get("home", "")),
+            ("Enterprise", pkeys.get("enterprise", "")),
+            ("Education", pkeys.get("education", "")),
+        ]
+        entries = [f"  {_ps_sq(ed)} = {_ps_sq(val)}" for ed, val in ed_map if val]
+        if entries:
+            lines += [
+                "# Windows Activation (edition-matched product key)",
+                "$EditionKeys = @{",
+                *entries,
+                "}",
+                "try {",
+                "  $Ed = (Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' -Name EditionID -ErrorAction SilentlyContinue).EditionID",
+                "  Log ('Detected Windows EditionID: ' + $Ed)",
+                "  if ($Ed -and $EditionKeys.ContainsKey($Ed)) {",
+                "    $K = $EditionKeys[$Ed]",
+                "    $Tail = if ($K.Length -ge 5) { $K.Substring($K.Length - 5) } else { '*****' }",
+                "    Log ('Installing Windows product key ending in ' + $Tail + '...')",
+                "    & cscript //nologo C:\\Windows\\System32\\slmgr.vbs /ipk $K 2>&1 | Tee-Object -FilePath $Log -Append | Out-Null",
+                "    Log 'Activating Windows online (slmgr /ato)...'",
+                "    & cscript //nologo C:\\Windows\\System32\\slmgr.vbs /ato 2>&1 | Tee-Object -FilePath $Log -Append | Out-Null",
+                "  } else {",
+                "    Log 'No custom product key configured for this edition (leaving firmware/digital license).'",
+                "  }",
+                "} catch {",
+                "  Log ('Windows activation error: ' + $_.Exception.Message)",
+                "}",
+            ]
     if ids:
         arr = ", ".join(_ps_sq(x) for x in ids)
         lines += [
@@ -250,7 +290,14 @@ def _build_unattend_xml(cfg):
     skip_oobe = bool(cfg.get("skip_oobe", True))
     local_user = re.sub(r"[^A-Za-z0-9._\-]", "", _ascii(cfg.get("local_user") or ""))[:20]
     local_pass = _ascii(cfg.get("local_pass") or "")
-    has_bootstrap = bool(_ascii(cfg.get("script_url")).strip() or cfg.get("winget_apps") or _ascii(cfg.get("ssh_pubkey")).strip() or _ascii(cfg.get("custom_ps")).strip() or _ascii(cfg.get("wifi_ssid")).strip())
+    has_bootstrap = bool(
+        _ascii(cfg.get("script_url")).strip()
+        or cfg.get("winget_apps")
+        or _ascii(cfg.get("ssh_pubkey")).strip()
+        or _ascii(cfg.get("custom_ps")).strip()
+        or _ascii(cfg.get("wifi_ssid")).strip()
+        or any(_clean_win_key(v) for v in (cfg.get("product_keys") or {}).values())
+    )
 
     comp_xml = f"      <ComputerName>{xml_esc(cname)}</ComputerName>\n" if cname else "      <ComputerName>*</ComputerName>\n"
 
@@ -348,6 +395,14 @@ def build_encrypted_payload(cfg, passphrase, out_path=DEFAULT_ENC_PATH, delete_p
     winget_apps = [str(x) for x in (cfg.get("winget_apps") or []) if x]
     ssh_pubkey = _ascii(cfg.get("ssh_pubkey") or "").strip()
     custom_ps = _ascii(cfg.get("custom_ps") or "")
+    raw_keys = cfg.get("product_keys") or {}
+    product_keys = {
+        "pro": _clean_win_key(raw_keys.get("pro") or ""),
+        "pro_ws": _clean_win_key(raw_keys.get("pro_ws") or ""),
+        "home": _clean_win_key(raw_keys.get("home") or ""),
+        "enterprise": _clean_win_key(raw_keys.get("enterprise") or ""),
+        "education": _clean_win_key(raw_keys.get("education") or ""),
+    }
 
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     tmp_dir = tempfile.mkdtemp(prefix="wb-custom-build-")
@@ -369,6 +424,7 @@ def build_encrypted_payload(cfg, passphrase, out_path=DEFAULT_ENC_PATH, delete_p
             "computer_name": _ascii(cfg.get("computer_name") or "").strip(),
             "timezone": _ascii(cfg.get("timezone") or "Eastern Standard Time").strip(),
             "ssh_pubkey": ssh_pubkey,
+            "product_keys": product_keys,
             "custom_ps": custom_ps,
         }
         with open(os.path.join(root, "payload-meta.json"), "w", encoding="utf-8") as f:
@@ -385,7 +441,7 @@ def build_encrypted_payload(cfg, passphrase, out_path=DEFAULT_ENC_PATH, delete_p
             f.write(_build_bootstrap_ps1(script_url, wifi_ssid))
 
         with open(os.path.join(root, "Install-Apps.ps1"), "w", encoding="ascii") as f:
-            f.write(_build_install_apps_ps1(winget_apps, ssh_pubkey, custom_ps))
+            f.write(_build_install_apps_ps1(winget_apps, ssh_pubkey, custom_ps, product_keys=product_keys))
 
         with open(os.path.join(root, "Stage-Provisioning.ps1"), "w", encoding="ascii") as f:
             f.write(_build_stage_provisioning_ps1())

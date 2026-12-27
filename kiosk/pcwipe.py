@@ -18,7 +18,7 @@ Zero-WinPE single-boot automation for Dell, Surface, Panasonic, and generic UEFI
        - Stages matched model drivers into C:\\Windows\\Setup\\Drivers\\ + Unattend.xml specialize pnputil.
        - Generates UEFI BCD system store + registers UEFI NVRAM boot entry.
 """
-import csv, json, os, re, shutil, subprocess, time
+import csv, fnmatch, json, os, re, shutil, subprocess, time
 
 import dockwipe as dw
 import jmnvme as jm
@@ -130,6 +130,7 @@ def _resolve_wim_edition(is_ws, wim_path=WIM_PATH):
 def host_profile():
     vendor = _dmi("sys_vendor") or "Unknown"
     model = _dmi("product_name") or "Unknown"
+    board = _dmi("board_name") or ""
     serial = _dmi("product_serial") or "Unknown"
     sku = _dmi("product_sku") or ""
     bios_ver = _dmi("bios_version") or ""
@@ -145,6 +146,7 @@ def host_profile():
     return {
         "vendor": vendor,
         "model": model,
+        "board": board,
         "serial": serial,
         "sku": sku,
         "bios_version": bios_ver,
@@ -216,6 +218,25 @@ def match_driver_pack(prof):
                 info = _pack_info(hit["folder"], f"SKU {sku}")
                 if info:
                     return info
+        except Exception:
+            pass
+
+    # 1.5 Declarative match-rules.json (Surface Pro 7+, Surface Laptop 7, Toughbooks, SKU-less Dells)
+    rules_path = os.path.join(DRIVERS_DIR, "match-rules.json")
+    if os.path.isfile(rules_path):
+        try:
+            rdata = json.loads(open(rules_path, "r", encoding="utf-8-sig").read())
+            for rule in (rdata.get("rules") or []):
+                on = (rule.get("on") or "model").lower()
+                pat = (rule.get("match") or "").strip()
+                fld = (rule.get("folder") or "").strip()
+                if not pat or not fld:
+                    continue
+                val = (prof.get("board") or "") if on == "baseboard" else (prof.get("model") or "")
+                if val and fnmatch.fnmatchcase(val.lower(), pat.lower()):
+                    info = _pack_info(fld, f"match-rule ({pat})")
+                    if info:
+                        return info
         except Exception:
             pass
 
