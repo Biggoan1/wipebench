@@ -549,6 +549,14 @@ def run_pc_workflow(mode="auto", auto_reboot=True, log_cb=None, progress_cb=None
         drv = match_driver_pack(prof)
         log(f"=== Starting Pure-Linux Windows 11 Reimage on {target['dev']} ({prof['wim_edition']}) ===")
         log(f"Driver Pack: {drv['folder'] or 'none'} ({drv['source']}, {drv['infs']} INFs)")
+        custom_dir = None
+        for cname in ("CustomJohn", "CustomPayload"):
+            cp = os.path.join(PAYLOAD_DIR, cname)
+            if os.path.isdir(cp):
+                custom_dir = cp
+                break
+        if custom_dir:
+            log(f"Custom Payload detected on USB stick: {custom_dir} (staging into Windows)")
         prog(55, f"Applying {prof['wim_edition']} to {target['dev']} (zero WinPE)…")
         wr.reimage_disk(
             disk=target["dev"],
@@ -556,6 +564,7 @@ def run_pc_workflow(mode="auto", auto_reboot=True, log_cb=None, progress_cb=None
             index=prof["wim_index"],
             drivers_dir=drv["path"] or None,
             drivers_dirs=drv.get("paths") or None,
+            custom_dir=custom_dir,
             register_nvram=True,
         )
         log("Windows 11 applied + UEFI BCD built + drivers staged for specialize pass!")

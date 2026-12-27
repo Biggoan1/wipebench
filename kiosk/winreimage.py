@@ -211,7 +211,65 @@ def write_driver_unattend(win_mnt, drivers_dir=None, drivers_dirs=None):
     print("Wrote Panther/Unattend.xml + Setup/Scripts/InstallDrivers.cmd", flush=True)
 
 
-def reimage_disk(disk, wim_path, index=5, drivers_dir=None, drivers_dirs=None, register_nvram=False):
+def stage_custom_payload(win_mnt, custom_dir):
+    """Stage optional Custom Payload (Bootstrap.ps1, Install-Apps.ps1, Wifi/*.xml, unattend.xml) onto Windows NTFS.
+
+    Preserves WipeBench's InstallDrivers.cmd specialize command even when using a custom unattend.xml.
+    """
+    if not custom_dir or not os.path.isdir(custom_dir):
+        return
+    scripts_dst = os.path.join(win_mnt, "Distrib", "Scripts")
+    wifi_dst = os.path.join(win_mnt, "Windows", "Setup", "Scripts", "Wifi")
+    panther_dst = os.path.join(win_mnt, "Windows", "Panther")
+    os.makedirs(scripts_dst, exist_ok=True)
+    os.makedirs(panther_dst, exist_ok=True)
+
+    for fn in ("Bootstrap.ps1", "Install-Apps.ps1"):
+        sp = os.path.join(custom_dir, fn)
+        if os.path.isfile(sp):
+            shutil.copy2(sp, os.path.join(scripts_dst, fn))
+
+    extra_scripts = os.path.join(custom_dir, "Scripts")
+    if os.path.isdir(extra_scripts):
+        run(["rsync", "-a", extra_scripts.rstrip("/") + "/", scripts_dst.rstrip("/") + "/"])
+
+    wifi_src = os.path.join(custom_dir, "Wifi")
+    if os.path.isdir(wifi_src):
+        os.makedirs(wifi_dst, exist_ok=True)
+        for fn in os.listdir(wifi_src):
+            if fn.lower().endswith(".xml"):
+                shutil.copy2(os.path.join(wifi_src, fn), os.path.join(wifi_dst, fn))
+
+    # Merge custom unattend.xml while ensuring InstallDrivers.cmd still runs in specialize
+    unattend_src = os.path.join(custom_dir, "unattend.xml")
+    if not os.path.isfile(unattend_src):
+        unattend_src = os.path.join(custom_dir, "Unattend.xml")
+    if os.path.isfile(unattend_src):
+        txt = open(unattend_src, "r", encoding="utf-8-sig").read()
+        if "InstallDrivers.cmd" not in txt:
+            drv_cmd = (
+                '    <component name="Microsoft-Windows-Deployment" processorArchitecture="amd64" '
+                'publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" '
+                'xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">\n'
+                '      <RunSynchronous>\n'
+                '        <RunSynchronousCommand wcm:action="add">\n'
+                '          <Order>1</Order>\n'
+                '          <Description>WipeBench Driver Install (pnputil)</Description>\n'
+                '          <Path>cmd /c C:\\Windows\\Setup\\Scripts\\InstallDrivers.cmd</Path>\n'
+                '        </RunSynchronousCommand>\n'
+                '      </RunSynchronous>\n'
+                '    </component>\n'
+            )
+            if '<settings pass="specialize">' in txt:
+                txt = txt.replace('<settings pass="specialize">', '<settings pass="specialize">\n' + drv_cmd, 1)
+            elif "</unattend>" in txt:
+                txt = txt.replace("</unattend>", f'  <settings pass="specialize">\n{drv_cmd}  </settings>\n</unattend>', 1)
+        with open(os.path.join(panther_dst, "Unattend.xml"), "w", encoding="utf-8") as f:
+            f.write(txt)
+    print(f"Staged Custom Payload from {custom_dir} -> C:\\Distrib\\Scripts + Panther\\Unattend.xml", flush=True)
+
+
+def reimage_disk(disk, wim_path, index=5, drivers_dir=None, drivers_dirs=None, custom_dir=None, register_nvram=False):
     t0 = time.time()
     print(f"=== Pure-Linux Windows 11 Reimage: {disk} <- {wim_path} (index {index}) ===", flush=True)
 
@@ -271,8 +329,10 @@ def reimage_disk(disk, wim_path, index=5, drivers_dir=None, drivers_dirs=None, r
             raise RuntimeError(f"BCD-Template missing at {bcd_tpl}")
         build_uefi_bcd(bcd_tpl, os.path.join(dst_ms, "BCD"), disk_guid, efi_guid, win_guid)
 
-        # 5. Stage drivers + Unattend.xml (specialize pnputil)
+        # 5. Stage drivers + Unattend.xml (specialize pnputil) + optional Custom Payload
         write_driver_unattend(mnt_win, drivers_dir=drivers_dir, drivers_dirs=drivers_dirs)
+        if custom_dir:
+            stage_custom_payload(mnt_win, custom_dir)
 
         run(["sync"])
     finally:
