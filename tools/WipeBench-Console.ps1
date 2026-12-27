@@ -268,7 +268,9 @@ function Start-Tool {
     }
     Write-Log ("`n=== $What ===") 'DeepSkyBlue'
     Write-Log ("    $ToolName " + (($ToolArgs.GetEnumerator() | ForEach-Object {
-        if ($_.Value -is [switch] -or $_.Value -is [bool]) { "-$($_.Key)" } else { "-$($_.Key) '$($_.Value)'" } }) -join ' ')) 'Gray'
+        if ($_.Key -eq 'CustomPassphrase') { "-CustomPassphrase '***'" }
+        elseif ($_.Value -is [switch] -or $_.Value -is [bool]) { "-$($_.Key)" }
+        else { "-$($_.Key) '$($_.Value)'" } }) -join ' ')) 'Gray'
     $script:job = Start-Job -ScriptBlock {
         param($p, $a)
         $ErrorActionPreference = 'Continue'
@@ -279,6 +281,7 @@ function Start-Tool {
         # type names (FormatStartData / MSFT_Volume / FileInfo).
         & $p @a *>&1 | Out-String -Stream -Width 160
     } -ArgumentList $path, $ToolArgs
+    if ($env:WB_CUSTOM_PASS) { $env:WB_CUSTOM_PASS = $null }
     $script:jobStart = Get-Date
     $script:jobWhat = $What
     $script:phase = ""
@@ -452,6 +455,29 @@ $btnCapture.Add_Click({
     Start-Tool -ToolName "Capture-WipeBenchImage.ps1" -ToolArgs $a -What "Capture from disk $($d.Number) ($($d.Model))"
 })
 
+function Prompt-CustomPassphrase([string]$ArchiveName) {
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = "Unlock Encrypted Custom Payload"
+    $dlg.Size = '420,165'
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $lbl = New-Object Windows.Forms.Label
+    $lbl.Text = "Enter passphrase for ${ArchiveName}:"
+    $lbl.Location = '14,14'; $lbl.AutoSize = $true
+    $tb = New-Object Windows.Forms.TextBox
+    $tb.Location = '14,40'; $tb.Width = 376; $tb.UseSystemPasswordChar = $true
+    $ok = New-Object Windows.Forms.Button
+    $ok.Text = "Unlock"; $ok.Location = '226,82'; $ok.Width = 78; $ok.DialogResult = 'OK'
+    $can = New-Object Windows.Forms.Button
+    $can.Text = "Cancel"; $can.Location = '312,82'; $can.Width = 78; $can.DialogResult = 'Cancel'
+    $dlg.AcceptButton = $ok; $dlg.CancelButton = $can
+    $dlg.Controls.AddRange(@($lbl, $tb, $ok, $can))
+    $dlg.Add_Shown({ $tb.Focus() })
+    if ($dlg.ShowDialog($form) -eq 'OK') { return $tb.Text }
+    return $null
+}
+
 $btnBuild = New-Object Windows.Forms.Button
 $btnBuild.Text = "BUILD STICK on selected disk"; $btnBuild.Location = '390,326'; $btnBuild.Width = 240
 $btnBuild.BackColor = [Drawing.Color]::FromArgb(200, 30, 30); $btnBuild.ForeColor = [Drawing.Color]::White
@@ -467,7 +493,21 @@ $btnBuild.Add_Click({
     if ($chkSkipPayload.Checked) { $a['SkipPayload'] = [switch]::Present }
     if ($chkSkipDrivers.Checked) { $a['SkipDrivers'] = [switch]::Present }
     elseif ($chkGenericOnly.Checked) { $a['GenericDriversOnly'] = [switch]::Present }
-    if ($chkIncludeCustom.Checked) { $a['IncludeCustom'] = [switch]::Present }
+    if ($chkIncludeCustom.Checked) {
+        $a['IncludeCustom'] = [switch]::Present
+        if (-not $chkSkipPayload.Checked) {
+            $enc = $null
+            foreach ($en in @('CustomPayload.tar.gz.enc', 'CustomJohn.tar.gz.enc')) {
+                $cand = Join-Path (Join-Path $txtImage.Text 'payload') $en
+                if (Test-Path $cand) { $enc = $cand; break }
+            }
+            if ($enc) {
+                $pw = Prompt-CustomPassphrase -ArchiveName (Split-Path $enc -Leaf)
+                if ([string]::IsNullOrEmpty($pw)) { return }
+                $env:WB_CUSTOM_PASS = $pw
+            }
+        }
+    }
     if ($cmbVariant.SelectedItem -and $cmbVariant.SelectedItem -ne 'standard') { $a['Variant'] = [string]$cmbVariant.SelectedItem }
     $script:onDone = { Update-Disks }
     Start-Tool -ToolName "Build-WipeBenchUSB.ps1" -ToolArgs $a -What "Build stick on disk $($d.Number)$(if ($a.Variant) { " ($($a.Variant) image)" })"

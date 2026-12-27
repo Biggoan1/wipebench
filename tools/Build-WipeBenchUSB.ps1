@@ -45,6 +45,7 @@ param(
     [switch]$GenericDriversOnly,
     [switch]$IncludeCustom,                  # personal extras - off by default (see below)
     [string]$CustomFolder = "CustomJohn",
+    [string]$CustomPassphrase = "",          # optional passphrase for CustomPayload.tar.gz.enc (or set env:WB_CUSTOM_PASS)
     [string]$Variant = "",                   # e.g. "outside": reads wipebench-image.outside.json (a second Linux image, same winpe/payload)
     [switch]$AllowInternalDisk,
     [switch]$Force
@@ -68,6 +69,108 @@ $linuxImg = Join-Path $ImageRoot $mf.linux_image
 if (-not (Test-Path $linuxImg)) { throw "Linux image '$($mf.linux_image)' missing from $ImageRoot." }
 $linuxBytes = [int64]$mf.linux_part_bytes
 Say "Image set: version $($mf.version), captured $($mf.captured_utc) from $($mf.captured_from)$(if ($Variant) { " - VARIANT '$Variant'" })" Gray
+
+# ---------- encrypted custom payload helpers (OpenSSL AES-256-CBC PBKDF2-SHA256 200k) ----------
+function Find-CustomEncArchive {
+    param([string]$PayDir)
+    foreach ($n in @('CustomPayload.tar.gz.enc', 'CustomJohn.tar.gz.enc')) {
+        $p = Join-Path $PayDir $n
+        if (Test-Path $p) { return $p }
+    }
+    return $null
+}
+
+function Invoke-CustomEncCrypt {
+    param([string]$EncPath, [string]$Passphrase, [string]$ExtractTo = "")
+    if ([string]::IsNullOrEmpty($Passphrase)) { throw "Passphrase is required to unlock $(Split-Path $EncPath -Leaf)." }
+    $pwBytes = [Text.Encoding]::UTF8.GetBytes($Passphrase)
+    $fs = [IO.File]::OpenRead($EncPath)
+    $aes = $null; $dec = $null; $cs = $null
+    try {
+        $hdr = New-Object byte[] 16
+        if ($fs.Read($hdr, 0, 16) -ne 16) { throw "Encrypted archive is truncated." }
+        if ([Text.Encoding]::ASCII.GetString($hdr, 0, 8) -ne 'Salted__') { throw "Archive is not OpenSSL Salted__ format." }
+        $salt = New-Object byte[] 8
+        [Array]::Copy($hdr, 8, $salt, 0, 8)
+        $kdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($pwBytes, $salt, 200000, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+        $keyIv = $kdf.GetBytes(48)
+        $kdf.Dispose()
+        $aes = [System.Security.Cryptography.Aes]::Create()
+        $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
+        $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+        $key = New-Object byte[] 32; $iv = New-Object byte[] 16
+        [Array]::Copy($keyIv, 0, $key, 0, 32)
+        [Array]::Copy($keyIv, 32, $iv, 0, 16)
+        $aes.Key = $key; $aes.IV = $iv
+        $dec = $aes.CreateDecryptor()
+        $cs = New-Object System.Security.Cryptography.CryptoStream($fs, $dec, [System.Security.Cryptography.CryptoStreamMode]::Read)
+
+        if ([string]::IsNullOrEmpty($ExtractTo)) {
+            # Pre-flight verification only: confirm decrypted stream starts with a valid gzip-compressed tar header
+            $gz = New-Object IO.Compression.GZipStream($cs, [IO.Compression.CompressionMode]::Decompress)
+            try {
+                $tbuf = New-Object byte[] 512
+                $got = 0
+                while ($got -lt 512) {
+                    $r = $gz.Read($tbuf, $got, 512 - $got)
+                    if ($r -le 0) { break }
+                    $got += $r
+                }
+                $magic = [Text.Encoding]::ASCII.GetString($tbuf, 257, 5)
+                if ($got -lt 512 -or $magic -ne 'ustar') { throw "Incorrect custom payload passphrase." }
+            } catch {
+                throw "Incorrect custom payload passphrase."
+            } finally {
+                try { $gz.Dispose() } catch { }
+            }
+            return
+        }
+
+        $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
+        if (-not (Test-Path $tarExe)) { throw "tar.exe not found at $tarExe" }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $tarExe
+        $psi.Arguments = "-xzf - -C `"$ExtractTo`""
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $cs.CopyTo($proc.StandardInput.BaseStream)
+        } finally {
+            $proc.StandardInput.BaseStream.Close()
+        }
+        $err = $proc.StandardError.ReadToEnd()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) { throw "Failed to decrypt/extract custom payload (tar exit $($proc.ExitCode)): $err" }
+    } finally {
+        if ($cs)  { try { $cs.Dispose()  } catch { } }
+        if ($dec) { try { $dec.Dispose() } catch { } }
+        if ($aes) { try { $aes.Dispose() } catch { } }
+        $fs.Dispose()
+    }
+}
+
+$customEncPath = $null
+$resolvedCustomPass = $CustomPassphrase
+if ([string]::IsNullOrEmpty($resolvedCustomPass) -and -not [string]::IsNullOrEmpty($env:WB_CUSTOM_PASS)) {
+    $resolvedCustomPass = $env:WB_CUSTOM_PASS
+}
+if ($IncludeCustom -and -not $SkipPayload -and $mf.payload_dir) {
+    $prePayDir = Join-Path $ImageRoot $mf.payload_dir
+    $customEncPath = Find-CustomEncArchive -PayDir $prePayDir
+    if ($customEncPath) {
+        if ([string]::IsNullOrEmpty($resolvedCustomPass)) {
+            $sec = Read-Host "Enter passphrase for $(Split-Path $customEncPath -Leaf)" -AsSecureString
+            $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+            try { $resolvedCustomPass = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
+            finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+        }
+        Say "Verifying passphrase for $(Split-Path $customEncPath -Leaf) before touching target disk..." Cyan
+        Invoke-CustomEncCrypt -EncPath $customEncPath -Passphrase $resolvedCustomPass
+        Say "  Passphrase verified." Green
+    }
+}
 
 # ---------- target selection ----------
 if ($DiskNumber -lt 0) {
@@ -232,6 +335,7 @@ function Write-StickManifest {
             variant         = $(if ($Variant) { $Variant } else { 'standard' })
             image_version   = $mf.version
             image_captured  = $mf.captured_utc
+            linux_sha256    = $(if ($mf.linux_sha256) { [string]$mf.linux_sha256 } else { '' })
             tools_newest    = $toolTime
             driver_packs    = $packs
             driver_bytes    = $bytes
@@ -283,11 +387,17 @@ if (-not $SkipPayload -and $mf.payload_dir -and (Test-Path $payDir)) {
         catch { Say "  generic driver packs not refreshed: $_" Yellow }
     }
     $customPath = Join-Path $payDir $CustomFolder
+    $xf = @("/XF", "*.enc")
     if (Test-Path $customPath) {
-        if ($IncludeCustom) { Say "  -IncludeCustom: $CustomFolder\ will be copied (personal stick)" Gray }
+        if ($IncludeCustom -and -not $customEncPath) { Say "  -IncludeCustom: $CustomFolder\ will be copied (personal stick)" Gray }
         else { $xd += @("/XD", $customPath); Say "  $CustomFolder\ excluded (pass -IncludeCustom for your own stick)" Gray }
     }
-    robocopy $payDir "${payLetter}:\" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP @xd | Out-Null
+    robocopy $payDir "${payLetter}:\" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP @xd @xf | Out-Null
+    if ($IncludeCustom -and $customEncPath) {
+        Say "  Decrypting $(Split-Path $customEncPath -Leaf) directly onto ${payLetter}:\ (zero plaintext on C:)..." Cyan
+        Invoke-CustomEncCrypt -EncPath $customEncPath -Passphrase $resolvedCustomPass -ExtractTo "${payLetter}:\"
+        Say "  Encrypted custom payload extracted cleanly onto USB stick." Green
+    }
     if ($GenericDriversOnly -and -not $SkipDrivers) {
         $gen = Join-Path $payDrivers '.generic'
         if (Test-Path $gen) {
