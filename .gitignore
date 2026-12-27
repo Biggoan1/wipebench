@@ -7,6 +7,10 @@
 !*.ps1
 !*.psm1
 !*.sh
+!*.py
+!kiosk/grub.cfg
+!kiosk/wipebench-kiosk
+!kiosk/systemd/*.service
 !*.cmd
 !*.bat
 !*.md

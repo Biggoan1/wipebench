@@ -1,0 +1,16 @@
+[Unit]
+Description=WipeBench Kiosk Web & Touch Console (:8080)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/wipebench-station/station-web.py --host 0.0.0.0 --port 8080
+Restart=always
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+Environment=WIPEBENCH_IMAGES=/srv/wipebench/images
+Environment=WIPEBENCH_REPO=/srv/wipebench/repo
+Environment=WIPEBENCH_WORK=/srv/wipebench/work
+
+[Install]
+WantedBy=multi-user.target

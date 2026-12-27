@@ -1,0 +1,827 @@
+#!/usr/bin/env python3
+"""stickbuilder.py - Native Linux WipeBench USB stick builder & driver syncer.
+
+Builds bootable GPT WipeBench sticks identical in layout to Build-WipeBenchUSB.ps1:
+  P1  2 GiB  FAT32  WINPE          (winpe/ + patched BPB vol serial + WIPEBENCH_USB.lock)
+  P2  8 GiB  raw    ext4 image     (dd from linux-part.img or linux-part.img.outside)
+  P3  rest   NTFS   WIPEBENCHNTFS  (sources/install.wim, Tools/, Drivers/, WIPEBENCH_USB.lock)
+
+Safety gates:
+  - Refuses any disk hosting /, /boot, or /boot/efi
+  - Refuses non-USB disks (TRAN != usb)
+  - Refuses the JMicron Bi-MS02 wipe dock (VID 152d) so you never format a dock drive
+"""
+import json, os, re, shutil, socket, subprocess, sys, tempfile, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import jmnvme as j
+import version as wbver
+
+IMAGE_ROOT = os.environ.get("WIPEBENCH_IMAGES", "/srv/wipebench/images")
+REPO_ROOT = os.environ.get("WIPEBENCH_REPO", "/srv/wipebench/repo")
+
+
+def _run(cmd, log_cb=None, check=True):
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines = []
+    for line in p.stdout:
+        line = line.rstrip("\r\n")
+        if line:
+            lines.append(line)
+            if log_cb:
+                log_cb(line)
+    rc = p.wait()
+    if check and rc != 0:
+        raise RuntimeError(f"Command failed (rc={rc}): {' '.join(cmd)}\n" + "\n".join(lines[-10:]))
+    return rc, "\n".join(lines)
+
+
+def _boot_disks():
+    """Return set of parent disk names (e.g. {'nvme0n1'}) backing /, /boot, /boot/efi."""
+    protected = set()
+    try:
+        out = subprocess.check_output(
+            ["lsblk", "-J", "-o", "NAME,PKNAME,MOUNTPOINT,TYPE"], text=True
+        )
+        data = json.loads(out)
+    except Exception:
+        return protected
+
+    def walk(nodes, top_disk=None):
+        for n in nodes:
+            disk = n["name"] if n.get("type") == "disk" else top_disk
+            mp = n.get("mountpoint") or ""
+            if mp in ("/", "/boot", "/boot/efi") or mp.startswith("/boot/"):
+                if disk:
+                    protected.add(disk)
+            if n.get("children"):
+                walk(n["children"], disk)
+
+    walk(data.get("blockdevices", []))
+    return protected
+
+
+def _read_ext4_version(part_dev):
+    """Read (VERSION, BUILD) from /opt/wipebench-station/version.py inside an unmounted ext4 partition via debugfs."""
+    dbg = shutil.which("debugfs") or ("/usr/sbin/debugfs" if os.path.isfile("/usr/sbin/debugfs") else None)
+    if not dbg or not part_dev:
+        return "", ""
+    try:
+        r = subprocess.run(
+            [dbg, "-R", "cat /opt/wipebench-station/version.py", part_dev],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r.returncode != 0 or not r.stdout:
+            return "", ""
+        mv = re.search(r'^VERSION\s*=\s*["\']([^"\']+)["\']', r.stdout, re.M)
+        mb = re.search(r'^BUILD\s*=\s*["\']([^"\']+)["\']', r.stdout, re.M)
+        return (mv.group(1) if mv else ""), (mb.group(1) if mb else "")
+    except Exception:
+        return "", ""
+
+
+def _read_lock_from_part(part_dev):
+    """Best-effort read of WIPEBENCH_USB.lock from P1 (FAT32) without leaving anything mounted."""
+    if not part_dev:
+        return {}
+    # If already mounted somewhere, read directly
+    try:
+        mp = subprocess.check_output(["findmnt", "-n", "-o", "TARGET", part_dev], text=True, stderr=subprocess.DEVNULL).strip()
+        if mp:
+            lp = os.path.join(mp, "WIPEBENCH_USB.lock")
+            if os.path.isfile(lp):
+                return json.loads(open(lp, "r", encoding="utf-8-sig").read())
+            return {}
+    except Exception:
+        pass
+    mnt = tempfile.mkdtemp(prefix="wb-chk-")
+    try:
+        r = subprocess.run(["mount", "-o", "ro", part_dev, mnt], capture_output=True, timeout=8)
+        if r.returncode == 0:
+            lp = os.path.join(mnt, "WIPEBENCH_USB.lock")
+            if os.path.isfile(lp):
+                return json.loads(open(lp, "r", encoding="utf-8-sig").read())
+    except Exception:
+        pass
+    finally:
+        subprocess.run(["umount", mnt], capture_output=True, check=False)
+        shutil.rmtree(mnt, ignore_errors=True)
+    return {}
+
+
+def inspect_stick(dev, variant="standard"):
+    """Compare an existing WipeBench USB stick's Linux version + SHA-256 against this Kiosk's latest image."""
+    mf_name = "wipebench-image.outside.json" if variant == "outside" else "wipebench-image.json"
+    mf_path = os.path.join(IMAGE_ROOT, mf_name)
+    mf = json.loads(open(mf_path, "r", encoding="utf-8-sig").read()) if os.path.isfile(mf_path) else {}
+
+    out = subprocess.check_output(["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,FSTYPE,LABEL,TYPE", dev], text=True)
+    devs = json.loads(out).get("blockdevices") or []
+    parts = (devs[0].get("children") if devs else None) or [b for b in devs if b.get("type") == "part"]
+    p1 = parts[0]["path"] if len(parts) >= 1 else ""
+    p2 = parts[1]["path"] if len(parts) >= 2 else ""
+
+    stick_ver, stick_build = _read_ext4_version(p2)
+    lock = _read_lock_from_part(p1)
+    stick_variant = (lock.get("variant") or "").strip()
+    stick_sha = (lock.get("linux_sha256") or "").strip().upper()
+    kiosk_sha = (mf.get("linux_sha256") or "").strip().upper()
+    kiosk_ver = wbver.VERSION
+    kiosk_build = wbver.BUILD
+
+    ver_match = bool(stick_ver) and (stick_ver == kiosk_ver) and (stick_build == kiosk_build)
+    variant_match = (not stick_variant) or (stick_variant == variant)
+    sha_match = (not kiosk_sha) or (not stick_sha) or (stick_sha == kiosk_sha)
+    up_to_date = ver_match and variant_match and sha_match
+
+    if up_to_date:
+        summary = f"Up to date — stick has v{stick_ver} (build {stick_build}, {variant})"
+    elif stick_ver:
+        vnote = f", variant {stick_variant}→{variant}" if (stick_variant and stick_variant != variant) else ""
+        summary = f"Update available — stick has v{stick_ver} ({stick_build}{vnote}), Kiosk has v{kiosk_ver} ({kiosk_build})"
+    else:
+        summary = f"Update available — stick version unknown/older, Kiosk has v{kiosk_ver} ({kiosk_build})"
+
+    return {
+        "dev": dev,
+        "variant": variant,
+        "stick_variant": stick_variant,
+        "stick_version": stick_ver,
+        "stick_build": stick_build,
+        "stick_sha256": stick_sha,
+        "kiosk_version": kiosk_ver,
+        "kiosk_build": kiosk_build,
+        "kiosk_sha256": kiosk_sha,
+        "up_to_date": up_to_date,
+        "summary": summary,
+    }
+
+
+def list_disks():
+    """List block disks with safety classification for Build Stick & Sync Drivers."""
+    protected = _boot_disks()
+    out = subprocess.check_output(
+        ["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,TRAN,MODEL,SERIAL,RM,MOUNTPOINT,TYPE,FSTYPE,LABEL,VENDOR"],
+        text=True,
+    )
+    data = json.loads(out)
+    disks = []
+    for d in data.get("blockdevices", []):
+        if d.get("type") != "disk":
+            continue
+        name = d["name"]
+        size = int(d.get("size") or 0)
+        if size == 0:
+            continue
+        path = d["path"]
+        tran = (d.get("tran") or "").lower()
+        vid, pid = j.usb_ids(path) if name.startswith("sd") else (None, None)
+        is_boot = name in protected
+        is_dock = (vid == j.JMICRON_VID)
+        is_usb = (tran == "usb")
+        children = d.get("children") or []
+        labels = [c.get("label") or "" for c in children]
+        is_wipebench = ("WIPEBENCHNTFS" in labels) or ("WINPE" in labels)
+        stick_ver, stick_build = "", ""
+        linux_up_to_date = False
+        if is_wipebench and is_usb and (not is_boot) and (not is_dock) and len(children) >= 2:
+            p2_path = children[1].get("path") or ""
+            stick_ver, stick_build = _read_ext4_version(p2_path)
+            linux_up_to_date = bool(stick_ver) and (stick_ver == wbver.VERSION) and (stick_build == wbver.BUILD)
+        eligible = is_usb and (not is_boot) and (not is_dock) and size >= 20 * (1024 ** 3)
+        reason = ""
+        if is_boot:
+            reason = "PROTECTED (boot/system disk)"
+        elif is_dock:
+            reason = f"PROTECTED (Bi-MS02 wipe dock {vid}:{pid})"
+        elif not is_usb:
+            reason = f"PROTECTED (not USB: {tran or 'internal'})"
+        elif size < 20 * (1024 ** 3):
+            reason = "Too small (< 20 GB)"
+        disks.append({
+            "name": name,
+            "path": path,
+            "size_bytes": size,
+            "size_gb": round(size / 1e9, 1),
+            "tran": tran or "internal",
+            "vendor": (d.get("vendor") or "").strip(),
+            "model": (d.get("model") or "").strip(),
+            "serial": (d.get("serial") or "").strip(),
+            "usb_id": f"{vid}:{pid}" if vid else "",
+            "is_boot": is_boot,
+            "is_dock": is_dock,
+            "is_usb": is_usb,
+            "is_wipebench": is_wipebench,
+            "stick_version": stick_ver,
+            "stick_build": stick_build,
+            "kiosk_version": wbver.VERSION,
+            "kiosk_build": wbver.BUILD,
+            "linux_up_to_date": linux_up_to_date,
+            "eligible": eligible,
+            "reason": reason,
+            "labels": [l for l in labels if l],
+        })
+    return disks
+
+
+def list_variants():
+    """Read wipebench-image*.json manifests and inspect available payload components."""
+    out = []
+    for variant, fname in [("standard", "wipebench-image.json"), ("outside", "wipebench-image.outside.json")]:
+        mp = os.path.join(IMAGE_ROOT, fname)
+        if not os.path.isfile(mp):
+            continue
+        mf = json.loads(open(mp, "r", encoding="utf-8-sig").read())
+        img_path = os.path.join(IMAGE_ROOT, mf["linux_image"])
+        out.append({
+            "variant": variant,
+            "version": mf.get("version", ""),
+            "captured_utc": mf.get("captured_utc", ""),
+            "amended_utc": mf.get("amended_utc", ""),
+            "note": mf.get("variant_note", "Standard WipeBench image (full Linux + drivers)"),
+            "linux_image": mf["linux_image"],
+            "linux_image_present": os.path.isfile(img_path),
+            "linux_part_bytes": int(mf.get("linux_part_bytes", 8589934592)),
+            "winpe_vol_serial": mf.get("winpe_vol_serial", ""),
+            "manifest_path": mp,
+        })
+    pay = os.path.join(IMAGE_ROOT, "payload")
+    winpe = os.path.join(IMAGE_ROOT, "winpe")
+    drv = os.path.join(pay, "Drivers")
+    gen = os.path.join(drv, ".generic")
+    cust = os.path.join(pay, "CustomJohn")
+    wim = os.path.join(pay, "sources", "install.wim")
+    return {
+        "image_root": IMAGE_ROOT,
+        "variants": out,
+        "has_winpe": os.path.isdir(winpe),
+        "has_install_wim": os.path.isfile(wim),
+        "install_wim_gb": round(os.path.getsize(wim) / 1e9, 2) if os.path.isfile(wim) else 0,
+        "has_drivers": os.path.isdir(drv),
+        "has_generic": os.path.isdir(gen),
+        "has_custom": os.path.isdir(cust),
+    }
+
+
+def _patch_fat32_serial(part_dev, hex_serial, log_cb=None):
+    """Patch exact 4-byte FAT32 volume serial at BPB 0x43..0x46 in sectors 0 and 6 (matches Build-WipeBenchUSB.ps1)."""
+    raw = bytes.fromhex(hex_serial.strip())
+    if len(raw) != 4:
+        raise ValueError(f"Expected 8 hex chars for winpe_vol_serial, got {hex_serial!r}")
+    fd = os.open(part_dev, os.O_RDWR)
+    try:
+        for sec in (0, 6):
+            os.lseek(fd, sec * 512, os.SEEK_SET)
+            buf = bytearray(os.read(fd, 512))
+            buf[0x43:0x47] = raw
+            os.lseek(fd, sec * 512, os.SEEK_SET)
+            os.write(fd, bytes(buf))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if log_cb:
+        log_cb(f"Patched FAT32 volume serial on {part_dev} -> {hex_serial} (sectors 0 & 6)")
+
+
+def _write_lock(root_dir, partition, mf, variant, drivers_mode, skip_payload, include_custom):
+    lock_path = os.path.join(root_dir, "WIPEBENCH_USB.lock")
+    drv_dir = os.path.join(root_dir, "Drivers")
+    packs = None
+    skus = None
+    cat = None
+    if os.path.isdir(drv_dir):
+        packs = sum(
+            1 for e in os.listdir(drv_dir)
+            if not e.startswith(".") and os.path.isdir(os.path.join(drv_dir, e))
+        )
+        si = os.path.join(drv_dir, "sku-index.json")
+        if os.path.isfile(si):
+            try:
+                jdata = json.loads(open(si, "r", encoding="utf-8-sig").read())
+                skus = len(jdata.get("skus", {}))
+                cat = jdata.get("catalog_version")
+            except Exception:
+                pass
+    manifest = {
+        "product": "WipeBench USB - do not wipe this disk.",
+        "partition": partition,
+        "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "built_by": f"root@{socket.gethostname()}",
+        "variant": variant,
+        "kiosk_version": wbver.VERSION,
+        "kiosk_build": wbver.BUILD,
+        "linux_sha256": (mf.get("linux_sha256") or "").upper(),
+        "image_version": mf.get("version", ""),
+        "image_captured": mf.get("captured_utc", ""),
+        "image_amended_utc": mf.get("amended_utc", ""),
+        "driver_packs": packs,
+        "sku_entries": skus,
+        "catalog_version": cat,
+        "skip_drivers": drivers_mode == "skip",
+        "generic_only": drivers_mode == "generic",
+        "skip_payload": bool(skip_payload),
+        "custom_included": bool(include_custom),
+    }
+    with open(lock_path, "w", encoding="ascii") as f:
+        json.dump(manifest, f, indent=2)
+
+
+def _unmount_disk(dev, log_cb=None):
+    out = subprocess.check_output(["lsblk", "-ln", "-o", "PATH,MOUNTPOINT", dev], text=True)
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[1].strip():
+            if log_cb:
+                log_cb(f"Unmounting {parts[0]} ({parts[1].strip()})")
+            subprocess.run(["umount", "-f", parts[0]], check=False)
+
+
+def _part_path(dev, num):
+    return f"{dev}p{num}" if dev[-1].isdigit() else f"{dev}{num}"
+
+
+def _dir_bytes(path):
+    try:
+        out = subprocess.check_output(["du", "-sb", path], text=True, stderr=subprocess.DEVNULL)
+        return int(out.split()[0])
+    except Exception:
+        return 0
+
+
+def _copy_tree(src, dst, excludes=None, delete=False, log_cb=None, progress_cb=None, pct_start=None, pct_end=None, label=None):
+    os.makedirs(dst, exist_ok=True)
+    cmd = ["rsync", "-rlt", "--no-perms", "--no-owner", "--no-group"]
+    if delete:
+        cmd.append("--delete")
+    for ex in (excludes or []):
+        cmd.extend(["--exclude", ex])
+    if not (progress_cb and pct_start is not None and pct_end is not None and label):
+        cmd.extend([src.rstrip("/") + "/", dst.rstrip("/") + "/"])
+        _run(cmd, log_cb=log_cb)
+        return
+
+    total_b = _dir_bytes(src)
+    total_gb = total_b / (1024 ** 3)
+    t0 = time.time()
+
+    if delete:
+        # Delta sync onto an existing destination: stream copied file byte counts
+        cmd.append("--out-format=%l")
+        cmd.extend([src.rstrip("/") + "/", dst.rstrip("/") + "/"])
+        progress_cb(pct_start, f"{label}: checking against {total_gb:.1f} GB library...")
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        done_b = 0
+        files = 0
+        last_t = t0
+        err_tail = []
+        for line in p.stdout:
+            s = line.strip()
+            if s.isdigit():
+                done_b += int(s)
+                files += 1
+            elif s:
+                err_tail.append(s)
+                if len(err_tail) > 10:
+                    err_tail.pop(0)
+            now = time.time()
+            if now - last_t >= 1.5:
+                last_t = now
+                el = max(1.0, now - t0)
+                mbps = round(done_b / (1024 * 1024) / el, 1)
+                frac = min(0.99, done_b / total_b) if total_b > 0 else 0.0
+                cur_pct = int(pct_start + frac * (pct_end - pct_start))
+                progress_cb(
+                    cur_pct,
+                    f"{label}: {done_b / (1024 ** 3):.2f} GB updated ({files} files, {mbps} MB/s)",
+                )
+        p.wait()
+        if p.returncode != 0:
+            raise RuntimeError(f"rsync failed (exit {p.returncode}): {' | '.join(err_tail[-3:])}")
+        progress_cb(pct_end, f"{label}: complete ({done_b / (1024 ** 3):.2f} GB updated, {files} files)")
+        return
+
+    # Fresh copy onto an empty destination: poll filesystem used-space delta (no pipe buffer deadlock)
+    cmd.extend([src.rstrip("/") + "/", dst.rstrip("/") + "/"])
+    used0 = shutil.disk_usage(dst).used
+    with tempfile.TemporaryFile(mode="w+") as errf:
+        p = subprocess.Popen(cmd, stdout=errf, stderr=subprocess.STDOUT, text=True)
+        while p.poll() is None:
+            time.sleep(2)
+            used1 = shutil.disk_usage(dst).used
+            done_b = max(0, used1 - used0)
+            if total_b > 0:
+                done_b = min(done_b, total_b)
+                frac = done_b / total_b
+                cur_pct = int(pct_start + frac * (pct_end - pct_start))
+                el = max(1.0, time.time() - t0)
+                mbps = round(done_b / (1024 * 1024) / el, 1)
+                progress_cb(
+                    cur_pct,
+                    f"{label}: {done_b / (1024 ** 3):.1f} GB / {total_gb:.1f} GB ({int(frac * 100)}%, {mbps} MB/s)",
+                )
+        if p.returncode != 0:
+            errf.seek(0)
+            out = errf.read()
+            raise RuntimeError(f"rsync failed (exit {p.returncode}): {out[-200:]}")
+    if total_b > 0:
+        progress_cb(pct_end, f"{label}: {total_gb:.1f} GB / {total_gb:.1f} GB (100%)")
+
+
+def build_stick(dev, variant="standard", drivers_mode="full", include_custom=False,
+                skip_payload=False, log_cb=None, progress_cb=None):
+    """Partition, format, flash Linux image, copy WinPE & payload onto a USB stick."""
+    t0 = time.time()
+    def log(msg):
+        if log_cb:
+            log_cb(msg)
+    def prog(pct, step):
+        if progress_cb:
+            progress_cb(pct, step)
+
+    disks = {d["path"]: d for d in list_disks()}
+    if dev not in disks:
+        raise RuntimeError(f"Disk {dev} not found")
+    d = disks[dev]
+    if not d["eligible"]:
+        raise RuntimeError(f"Refusing {dev}: {d['reason']}")
+
+    mf_name = "wipebench-image.outside.json" if variant == "outside" else "wipebench-image.json"
+    mf_path = os.path.join(IMAGE_ROOT, mf_name)
+    if not os.path.isfile(mf_path):
+        raise RuntimeError(f"Manifest not found: {mf_path}")
+    mf = json.loads(open(mf_path, "r", encoding="utf-8-sig").read())
+    linux_img = os.path.join(IMAGE_ROOT, mf["linux_image"])
+    linux_bytes = int(mf.get("linux_part_bytes", 8589934592))
+    if not os.path.isfile(linux_img):
+        raise RuntimeError(f"Linux image missing: {linux_img}")
+
+    linux_mib = (linux_bytes + 1024 * 1024 - 1) // (1024 * 1024)
+    p1_start = 1
+    p1_end = 1 + 2048  # 2 GiB
+    p2_end = p1_end + linux_mib
+
+    log(f"=== Building WipeBench ({variant}) on {dev} ({d['model']} {d['size_gb']} GB) ===")
+    log(f"Options: drivers={drivers_mode}, custom={include_custom}, skip_payload={skip_payload}")
+
+    prog(5, "Partitioning GPT")
+    _unmount_disk(dev, log_cb=log)
+    _run(["wipefs", "-a", dev], log_cb=log)
+    _run([
+        "parted", "-s", dev,
+        "mklabel", "gpt",
+        "mkpart", "WINPE", "fat32", f"{p1_start}MiB", f"{p1_end}MiB",
+        "set", "1", "msftdata", "on",
+        "mkpart", "linux", "ext4", f"{p1_end}MiB", f"{p2_end}MiB",
+        "mkpart", "WIPEBENCHNTFS", "ntfs", f"{p2_end}MiB", "100%",
+        "set", "3", "msftdata", "on",
+    ], log_cb=log)
+    _run(["partprobe", dev], check=False)
+    _run(["udevadm", "settle"], check=False)
+    time.sleep(1)
+
+    p1, p2, p3 = _part_path(dev, 1), _part_path(dev, 2), _part_path(dev, 3)
+
+    prog(12, "Formatting P1 (FAT32 WINPE) & P3 (NTFS)")
+    _run(["mkfs.vfat", "-F", "32", "-n", "WINPE", p1], log_cb=log)
+    if mf.get("winpe_vol_serial"):
+        _patch_fat32_serial(p1, mf["winpe_vol_serial"], log_cb=log)
+    _run(["mkfs.ntfs", "-Q", "-L", "WIPEBENCHNTFS", p3], log_cb=log)
+
+    prog(20, f"Flashing {mf['linux_image']} (8 GiB raw) -> {p2}")
+    log(f"Writing {linux_img} -> {p2} (8 GiB)...")
+    _run(["dd", f"if={linux_img}", f"of={p2}", "bs=4M", "conv=fsync"], log_cb=log)
+    log("Linux ext4 partition written and synced.")
+
+    mnt1 = tempfile.mkdtemp(prefix="wb-p1-")
+    mnt3 = tempfile.mkdtemp(prefix="wb-p3-")
+    try:
+        prog(45, "Copying WinPE boot files to P1")
+        _run(["mount", p1, mnt1], log_cb=log)
+        winpe_dir = os.path.join(IMAGE_ROOT, mf.get("winpe_dir", "winpe"))
+        if os.path.isdir(winpe_dir):
+            _copy_tree(
+                winpe_dir, mnt1,
+                excludes=["$RECYCLE.BIN", "System Volume Information", "*.bak", "*.bak-*", "*.sad", "*.old", "*.orig", "err.txt"],
+                log_cb=log,
+            )
+            log("WinPE copied to P1.")
+        _write_lock(mnt1, "winpe", mf, variant, drivers_mode, skip_payload, include_custom)
+
+        prog(55, "Mounting P3 (WIPEBENCHNTFS)")
+        _run(["mount", "-t", "ntfs-3g", p3, mnt3], log_cb=log)
+
+        if not skip_payload:
+            pay_dir = os.path.join(IMAGE_ROOT, mf.get("payload_dir", "payload"))
+            src_dir = os.path.join(pay_dir, "sources")
+            if os.path.isdir(src_dir):
+                prog(60, "Copying install.wim (sources/)")
+                log("Copying payload/sources/ (install.wim)...")
+                _copy_tree(src_dir, os.path.join(mnt3, "sources"), log_cb=log)
+
+            # Copy Tools/ + guides from repo
+            tools_src = os.path.join(REPO_ROOT, "tools")
+            if os.path.isdir(tools_src):
+                prog(68, "Copying WipeBench Tools/")
+                tools_dst = os.path.join(mnt3, "Tools")
+                os.makedirs(tools_dst, exist_ok=True)
+                for fn in os.listdir(tools_src):
+                    if fn.endswith((".ps1", ".cmd", ".sh")) and ".bak" not in fn:
+                        shutil.copy2(os.path.join(tools_src, fn), os.path.join(tools_dst, fn))
+                for doc in ("WipeBench-Operator-Guide.md", "README.md"):
+                    dp = os.path.join(REPO_ROOT, doc)
+                    if os.path.isfile(dp):
+                        shutil.copy2(dp, os.path.join(tools_dst, doc))
+                log("Tools/ populated on P3.")
+
+            # Copy Kiosk installer bundle (allows any WipeBench stick to install a WipeBench Kiosk from GRUB)
+            kiosk_src = os.path.join(pay_dir, "Kiosk")
+            if os.path.isdir(kiosk_src):
+                prog(70, "Copying WipeBench Kiosk installer bundle")
+                log("Copying payload/Kiosk/ (for GRUB 'Install WipeBench Kiosk')...")
+                _copy_tree(kiosk_src, os.path.join(mnt3, "Kiosk"), log_cb=log)
+                log("Kiosk/ bundle populated on P3.")
+
+            # Copy Drivers according to mode
+            drv_src = os.path.join(pay_dir, "Drivers")
+            drv_dst = os.path.join(mnt3, "Drivers")
+            if drivers_mode == "full" and os.path.isdir(drv_src):
+                prog(72, "Copying FULL Drivers library…")
+                log("Copying full Drivers/ library...")
+                _copy_tree(
+                    drv_src, drv_dst, excludes=["$RECYCLE.BIN", "System Volume Information"],
+                    log_cb=log, progress_cb=prog, pct_start=72, pct_end=92, label="Copying Drivers",
+                )
+                log("Full Drivers/ copy complete.")
+            elif drivers_mode == "generic" and os.path.isdir(os.path.join(drv_src, ".generic")):
+                prog(72, "Copying .generic fallback drivers (light stick)")
+                log("Copying Drivers/.generic/ + metadata (light stick)...")
+                os.makedirs(drv_dst, exist_ok=True)
+                _copy_tree(os.path.join(drv_src, ".generic"), os.path.join(drv_dst, ".generic"), log_cb=log)
+                for meta in ("sku-index.json", "match-rules.json"):
+                    mp = os.path.join(drv_src, meta)
+                    if os.path.isfile(mp):
+                        shutil.copy2(mp, os.path.join(drv_dst, meta))
+                log("Generic drivers copy complete.")
+            else:
+                log("Drivers skipped by request.")
+
+            if include_custom:
+                cust_src = os.path.join(pay_dir, "CustomJohn")
+                if os.path.isdir(cust_src):
+                    prog(92, "Copying CustomJohn/")
+                    log("Copying CustomJohn/...")
+                    _copy_tree(cust_src, os.path.join(mnt3, "CustomJohn"), log_cb=log)
+
+        _write_lock(mnt3, "payload", mf, variant, drivers_mode, skip_payload, include_custom)
+        prog(96, "Syncing and unmounting partitions")
+        _run(["sync"], check=False)
+    finally:
+        subprocess.run(["umount", mnt1], check=False)
+        subprocess.run(["umount", mnt3], check=False)
+        shutil.rmtree(mnt1, ignore_errors=True)
+        shutil.rmtree(mnt3, ignore_errors=True)
+
+    elapsed = round(time.time() - t0, 1)
+    prog(100, f"Build complete in {elapsed}s")
+    log(f"=== SUCCESS: WipeBench ({variant}) built on {dev} in {elapsed}s ===")
+    return {"dev": dev, "variant": variant, "drivers_mode": drivers_mode, "elapsed_s": elapsed}
+
+
+def sync_drivers_to_stick(dev, drivers_mode="full", log_cb=None, progress_cb=None):
+    """Mirror master Drivers/ (or .generic/ only) onto an existing WipeBench stick's P3."""
+    t0 = time.time()
+    def log(msg):
+        if log_cb:
+            log_cb(msg)
+    def prog(pct, step):
+        if progress_cb:
+            progress_cb(pct, step)
+
+    disks = {d["path"]: d for d in list_disks()}
+    if dev not in disks:
+        raise RuntimeError(f"Disk {dev} not found")
+    d = disks[dev]
+    if not d["eligible"]:
+        raise RuntimeError(f"Refusing {dev}: {d['reason']}")
+
+    # Locate NTFS payload partition (usually P3)
+    out = subprocess.check_output(["lsblk", "-J", "-o", "NAME,PATH,FSTYPE,LABEL,TYPE", dev], text=True)
+    devs = json.loads(out).get("blockdevices") or []
+    parts = (devs[0].get("children") if devs else None) or [b for b in devs if b.get("type") == "part"]
+    ntfs_part = None
+    for p in parts:
+        if (p.get("label") or "") == "WIPEBENCHNTFS" or (p.get("fstype") or "").lower() == "ntfs":
+            ntfs_part = p["path"]
+            break
+    if not ntfs_part:
+        raise RuntimeError(f"No WIPEBENCHNTFS partition found on {dev}")
+
+    _unmount_disk(dev, log_cb=log)
+    mnt3 = tempfile.mkdtemp(prefix="wb-sync-")
+    try:
+        prog(10, f"Mounting {ntfs_part}")
+        _run(["mount", "-t", "ntfs-3g", ntfs_part, mnt3], log_cb=log)
+        if not os.path.isfile(os.path.join(mnt3, "WIPEBENCH_USB.lock")):
+            raise RuntimeError(f"{ntfs_part} has no WIPEBENCH_USB.lock - refusing to touch non-WipeBench disk!")
+
+        drv_src = os.path.join(IMAGE_ROOT, "payload", "Drivers")
+        drv_dst = os.path.join(mnt3, "Drivers")
+        os.makedirs(drv_dst, exist_ok=True)
+        if drivers_mode == "generic":
+            prog(25, "Syncing .generic drivers to stick")
+            log(f"Mirroring .generic drivers -> {ntfs_part}/Drivers/.generic ...")
+            _copy_tree(os.path.join(drv_src, ".generic"), os.path.join(drv_dst, ".generic"), delete=True, log_cb=log)
+            for meta in ("sku-index.json", "match-rules.json"):
+                mp = os.path.join(drv_src, meta)
+                if os.path.isfile(mp):
+                    shutil.copy2(mp, os.path.join(drv_dst, meta))
+        else:
+            prog(25, "Mirroring FULL Drivers/ to stick")
+            log(f"Mirroring master Drivers/ -> {ntfs_part}/Drivers/ ...")
+            _copy_tree(
+                drv_src, drv_dst, excludes=["$RECYCLE.BIN", "System Volume Information"], delete=True,
+                log_cb=log, progress_cb=prog, pct_start=25, pct_end=94, label="Syncing Drivers",
+            )
+
+        prog(95, "Syncing & unmounting")
+        _run(["sync"], check=False)
+    finally:
+        subprocess.run(["umount", mnt3], check=False)
+        shutil.rmtree(mnt3, ignore_errors=True)
+
+    elapsed = round(time.time() - t0, 1)
+    prog(100, f"Drivers synced in {elapsed}s")
+    log(f"=== SUCCESS: Synced drivers ({drivers_mode}) to {dev} in {elapsed}s ===")
+    return {"dev": dev, "drivers_mode": drivers_mode, "elapsed_s": elapsed}
+
+
+def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=False, include_kiosk=True, force_p2=False, log_cb=None, progress_cb=None):
+    """Upgrade an existing WipeBench USB stick in-place (P1 WinPE/GRUB + P2 Linux + P3 Tools/Kiosk/Drivers) while preserving Evidence/."""
+    t0 = time.time()
+    def log(msg):
+        if log_cb:
+            log_cb(msg)
+    def prog(pct, step):
+        if progress_cb:
+            progress_cb(pct, step)
+
+    disks = {d["path"]: d for d in list_disks()}
+    if dev not in disks:
+        raise RuntimeError(f"Disk {dev} not found")
+    d = disks[dev]
+    if not d["eligible"]:
+        raise RuntimeError(f"Refusing {dev}: {d['reason']}")
+
+    mf_name = "wipebench-image.outside.json" if variant == "outside" else "wipebench-image.json"
+    mf_path = os.path.join(IMAGE_ROOT, mf_name)
+    if not os.path.isfile(mf_path):
+        raise RuntimeError(f"Manifest not found: {mf_path}")
+    mf = json.loads(open(mf_path, "r", encoding="utf-8-sig").read())
+    linux_img = os.path.join(IMAGE_ROOT, mf["linux_image"])
+    linux_bytes = int(mf.get("linux_part_bytes", 8589934592))
+    if not os.path.isfile(linux_img):
+        raise RuntimeError(f"Linux image missing: {linux_img}")
+
+    out = subprocess.check_output(["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,FSTYPE,LABEL,TYPE", dev], text=True)
+    devs = json.loads(out).get("blockdevices") or []
+    parts = (devs[0].get("children") if devs else None) or [b for b in devs if b.get("type") == "part"]
+    if len(parts) < 3:
+        raise RuntimeError(f"{dev} does not have the 3-partition WipeBench layout (WINPE + Linux + WIPEBENCHNTFS). Use BUILD NEW STICK instead.")
+
+    p1 = parts[0]["path"]
+    p2 = parts[1]["path"]
+    p2_bytes = int(parts[1].get("size") or 0)
+    p3 = parts[2]["path"]
+    if p2_bytes < linux_bytes:
+        raise RuntimeError(f"P2 ({p2}) is {p2_bytes // (1024**2)} MiB, smaller than {linux_bytes // (1024**2)} MiB Linux image. Use BUILD NEW STICK.")
+
+    log(f"=== Upgrading existing WipeBench stick {dev} ({d['model']} {d['size_gb']} GB) ===")
+    log(f"Variant={variant}, drivers={drivers_mode}, include_wim={include_wim}, include_kiosk={include_kiosk} (Evidence/ preserved)")
+
+    _unmount_disk(dev, log_cb=log)
+
+    # Verify it really is a WipeBench stick before touching P2
+    mnt1 = tempfile.mkdtemp(prefix="wb-up1-")
+    mnt3 = tempfile.mkdtemp(prefix="wb-up3-")
+    try:
+        prog(5, "Verifying existing WipeBench stick layout")
+        _run(["mount", p1, mnt1], log_cb=log)
+        _run(["mount", "-t", "ntfs-3g", p3, mnt3], log_cb=log)
+        has_lock = os.path.isfile(os.path.join(mnt1, "WIPEBENCH_USB.lock")) or os.path.isfile(os.path.join(mnt3, "WIPEBENCH_USB.lock"))
+        has_labels = ("WINPE" in (d.get("labels") or [])) or ("WIPEBENCHNTFS" in (d.get("labels") or []))
+        if not (has_lock or has_labels):
+            raise RuntimeError(f"{dev} has no WIPEBENCH_USB.lock or WINPE/WIPEBENCHNTFS labels — refusing to upgrade non-WipeBench disk!")
+
+        # Check existing stick Linux version & SHA-256 before reflashing 8 GiB P2
+        existing_lock = {}
+        for lp in (os.path.join(mnt1, "WIPEBENCH_USB.lock"), os.path.join(mnt3, "WIPEBENCH_USB.lock")):
+            if os.path.isfile(lp):
+                try:
+                    existing_lock = json.loads(open(lp, "r", encoding="utf-8-sig").read())
+                    break
+                except Exception:
+                    pass
+        stick_ver, stick_build = _read_ext4_version(p2)
+        stick_var = (existing_lock.get("variant") or "").strip()
+        stick_sha = (existing_lock.get("linux_sha256") or "").strip().upper()
+        kiosk_sha = (mf.get("linux_sha256") or "").strip().upper()
+        p2_current = (
+            (not force_p2)
+            and bool(stick_ver)
+            and (stick_ver == wbver.VERSION)
+            and (stick_build == wbver.BUILD)
+            and ((not stick_var) or (stick_var == variant))
+            and ((not kiosk_sha) or (not stick_sha) or (stick_sha == kiosk_sha))
+        )
+        log(f"Version check: stick={stick_ver or 'unknown'} ({stick_build or '-'}) vs Kiosk=v{wbver.VERSION} ({wbver.BUILD})")
+
+        # 1. Update P1 (WINPE + HiDPI GRUB + bottom Live/Install Kiosk entries)
+        prog(15, "Updating P1 (WinPE + HiDPI GRUB menu)")
+        winpe_dir = os.path.join(IMAGE_ROOT, mf.get("winpe_dir", "winpe"))
+        if os.path.isdir(winpe_dir):
+            _copy_tree(
+                winpe_dir, mnt1,
+                excludes=["$RECYCLE.BIN", "System Volume Information", "*.bak", "*.bak-*", "*.sad", "*.old", "*.orig", "err.txt"],
+                log_cb=log,
+            )
+            log("P1 WinPE & GRUB updated.")
+        _write_lock(mnt1, "winpe", mf, variant, drivers_mode, False, False)
+        subprocess.run(["umount", mnt1], check=True)
+
+        # Ensure FAT32 BPB serial matches grub.cfg
+        if mf.get("winpe_vol_serial"):
+            _patch_fat32_serial(p1, mf["winpe_vol_serial"], log_cb=log)
+
+        # 2. Reflash P2 (Linux Live/Install Kiosk + nwipe engine) — skip 8 GiB dd if already current!
+        if p2_current:
+            prog(58, f"P2 already at latest (v{stick_ver}) — skipping 8 GiB reflash")
+            log(f"P2 Linux image already matches latest v{stick_ver} ({stick_build}, sha256={kiosk_sha[:12]}...) — skipping 8 GiB reflash.")
+        else:
+            prog(30, f"Reflashing P2 ({mf['linux_image']}, 8 GiB)")
+            log(f"Flashing {linux_img} -> {p2} ...")
+            _run(["dd", f"if={linux_img}", f"of={p2}", "bs=4M", "conv=fsync"], log_cb=log)
+            log("P2 Linux partition upgraded.")
+
+        # 3. Update P3 (Tools/, Kiosk/, optional install.wim, and Drivers/ — NEVER touching Evidence/)
+        pay_dir = os.path.join(IMAGE_ROOT, mf.get("payload_dir", "payload"))
+        tools_src = os.path.join(REPO_ROOT, "tools")
+        if os.path.isdir(tools_src):
+            prog(60, "Updating P3 Tools/")
+            tools_dst = os.path.join(mnt3, "Tools")
+            os.makedirs(tools_dst, exist_ok=True)
+            for fn in os.listdir(tools_src):
+                if fn.endswith((".ps1", ".cmd", ".sh")) and ".bak" not in fn:
+                    shutil.copy2(os.path.join(tools_src, fn), os.path.join(tools_dst, fn))
+            log("P3 Tools/ updated.")
+
+        if include_kiosk:
+            kiosk_src = os.path.join(pay_dir, "Kiosk")
+            if os.path.isdir(kiosk_src):
+                prog(66, "Updating P3 Kiosk/ offline installer bundle")
+                log("Updating P3 Kiosk/ bundle...")
+                _copy_tree(kiosk_src, os.path.join(mnt3, "Kiosk"), delete=True, log_cb=log)
+                log("P3 Kiosk/ updated.")
+
+        if include_wim:
+            src_dir = os.path.join(pay_dir, "sources")
+            if os.path.isdir(src_dir):
+                prog(72, "Updating P3 sources/install.wim")
+                log("Updating P3 sources/install.wim...")
+                _copy_tree(src_dir, os.path.join(mnt3, "sources"), log_cb=log)
+
+        drv_src = os.path.join(pay_dir, "Drivers")
+        drv_dst = os.path.join(mnt3, "Drivers")
+        if drivers_mode == "full" and os.path.isdir(drv_src):
+            prog(76, "Syncing FULL Drivers/ to P3 (Evidence/ untouched)")
+            log("Syncing full Drivers/ -> P3/Drivers/ ...")
+            _copy_tree(
+                drv_src, drv_dst, excludes=["$RECYCLE.BIN", "System Volume Information"], delete=True,
+                log_cb=log, progress_cb=prog, pct_start=76, pct_end=95, label="Syncing Drivers",
+            )
+        elif drivers_mode == "generic" and os.path.isdir(os.path.join(drv_src, ".generic")):
+            prog(80, "Syncing .generic Drivers/ to P3")
+            os.makedirs(drv_dst, exist_ok=True)
+            _copy_tree(os.path.join(drv_src, ".generic"), os.path.join(drv_dst, ".generic"), delete=True, log_cb=log)
+            for meta in ("sku-index.json", "match-rules.json"):
+                mp = os.path.join(drv_src, meta)
+                if os.path.isfile(mp):
+                    shutil.copy2(mp, os.path.join(drv_dst, meta))
+
+        _write_lock(mnt3, "payload", mf, variant, drivers_mode, False, False)
+        prog(96, "Syncing and unmounting")
+        _run(["sync"], check=False)
+    finally:
+        subprocess.run(["umount", mnt1], check=False)
+        subprocess.run(["umount", mnt3], check=False)
+        shutil.rmtree(mnt1, ignore_errors=True)
+        shutil.rmtree(mnt3, ignore_errors=True)
+
+    elapsed = round(time.time() - t0, 1)
+    prog(100, f"Upgrade complete in {elapsed}s")
+    log(f"=== SUCCESS: Upgraded WipeBench stick {dev} ({variant}) in {elapsed}s ===")
+    return {"dev": dev, "variant": variant, "drivers_mode": drivers_mode, "elapsed_s": elapsed}
+
+
+if __name__ == "__main__":
+    import pprint
+    pprint.pprint({"disks": list_disks(), "variants": list_variants()})
