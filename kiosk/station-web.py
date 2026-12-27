@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, "/usr/local/sbin")
 import brand as br
+import custompayload as cp
 import dockwipe as dw
 import drivermanager as dm
 import jmnvme as jm
@@ -621,7 +622,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         <div id="disk-list">Loading disks…</div>
       </div>
       <div class="card">
-        <h2>Build / Sync Options</h2>
+        <h2><span>Build / Sync Options</span><button type="button" class="btn sm" onclick="openCustomBuilder()">Build Custom Payload</button></h2>
         <div style="display:flex;flex-direction:column;gap:12px">
           <div>
             <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Linux Image Variant</div>
@@ -788,6 +789,127 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
     </div>
   </section>
 </main>
+
+<!-- Custom Payload Builder Modal -->
+<div id="custom-builder-modal" style="display:none;position:fixed;inset:0;z-index:1750;background:rgba(0,0,0,.68);align-items:center;justify-content:center;padding:12px">
+  <div class="card" style="width:100%;max-width:740px;max-height:90vh;overflow-y:auto;margin:0;box-shadow:0 18px 44px rgba(0,0,0,.5)">
+    <h2 style="margin-bottom:8px">
+      <span style="display:inline-flex;align-items:center;gap:6px">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        Custom Payload Builder (AES-256)
+      </span>
+      <button type="button" class="btn sm" onclick="closeCustomBuilder()">Close</button>
+    </h2>
+    <div style="color:var(--muted);font-size:13px;margin-bottom:12px">
+      Creates an AES-256 encrypted Windows 11 provisioning bundle (<code>CustomPayload.tar.gz.enc</code>) staged automatically by both WipeBench 2.0 and WinPE when <b>Include Custom Payload</b> is checked. Zero plaintext stays on the Kiosk SSD.
+    </div>
+
+    <div id="cb-load-row" class="row" style="margin-bottom:12px;padding:8px 10px;background:var(--panel2);border-radius:8px;border:1px solid var(--border);display:none">
+      <span style="font-size:13px;color:var(--muted);flex:1">Encrypted payload already exists — unlock to pre-fill fields:</span>
+      <button type="button" class="btn sm" onclick="loadExistingCustom()">Unlock &amp; Load</button>
+    </div>
+
+    <div class="grid2" style="gap:10px;margin-bottom:10px">
+      <div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Wi-Fi Auto-Connect SSID (optional)</div>
+        <input type="text" id="cb-wifi-ssid" data-osk="1" placeholder="e.g. LabWiFi" style="width:100%">
+      </div>
+      <div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Wi-Fi Passphrase (blank = Open)</div>
+        <div class="row" style="flex-wrap:nowrap">
+          <input type="password" id="cb-wifi-pass" data-osk="1" placeholder="WPA2/WPA3 password" style="flex:1;min-width:0">
+          <button type="button" class="btn sm" onclick="const e=document.getElementById('cb-wifi-pass');e.type=e.type==='password'?'text':'password'">Show</button>
+        </div>
+      </div>
+    </div>
+
+    <div style="margin-bottom:10px">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Post-Install PowerShell Script URL (optional — pulled on first boot once online)</div>
+      <input type="text" id="cb-script-url" data-osk="1" placeholder="https://raw.githubusercontent.com/user/repo/main/Install-Apps.ps1" style="width:100%">
+    </div>
+
+    <div style="margin-bottom:10px">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:5px">Quick Winget Apps (local fallback / offline list)</div>
+      <div id="cb-winget-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:6px">
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Google.Chrome"> Google Chrome</label>
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="7zip.7zip"> 7-Zip</label>
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Git.Git"> Git</label>
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Microsoft.VisualStudioCode"> VS Code</label>
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="VideoLAN.VLC"> VLC</label>
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Microsoft.PowerToys"> PowerToys</label>
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Microsoft.WindowsTerminal"> Terminal</label>
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Notepad++.Notepad++"> Notepad++</label>
+      </div>
+    </div>
+
+    <div class="grid2" style="gap:10px;margin-bottom:10px">
+      <div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Local Admin Username (optional)</div>
+        <input type="text" id="cb-user" data-osk="1" placeholder="Leave blank for standard OOBE" style="width:100%">
+      </div>
+      <div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Local Admin Password (optional)</div>
+        <div class="row" style="flex-wrap:nowrap">
+          <input type="password" id="cb-user-pass" data-osk="1" placeholder="Account password" style="flex:1;min-width:0">
+          <button type="button" class="btn sm" onclick="const e=document.getElementById('cb-user-pass');e.type=e.type==='password'?'text':'password'">Show</button>
+        </div>
+      </div>
+      <div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Computer Name (optional, max 15 chars)</div>
+        <input type="text" id="cb-cname" data-osk="1" placeholder="Blank = Windows auto-name" style="width:100%">
+      </div>
+      <div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Time Zone</div>
+        <select id="cb-tz" style="width:100%">
+          <option value="Eastern Standard Time">Eastern (EST/EDT)</option>
+          <option value="Central Standard Time">Central (CST/CDT)</option>
+          <option value="Mountain Standard Time">Mountain (MST/MDT)</option>
+          <option value="Pacific Standard Time">Pacific (PST/PDT)</option>
+          <option value="UTC">UTC</option>
+        </select>
+      </div>
+    </div>
+
+    <div style="margin-bottom:10px">
+      <label class="chk" style="padding:6px 10px;font-size:13px"><input type="checkbox" id="cb-skip-oobe" checked> Skip OOBE screens (EULA, privacy, online account)</label>
+    </div>
+
+    <div style="margin-bottom:10px">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Optional OpenSSH Authorized Public Key (installs sshd on reimaged PC)</div>
+      <input type="text" id="cb-ssh-pub" data-osk="1" placeholder="ssh-ed25519 AAAA... user@host" style="width:100%">
+    </div>
+
+    <div style="margin-bottom:10px">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Optional Custom PowerShell Snippet (ASCII, PowerShell 5.1)</div>
+      <textarea id="cb-custom-ps" data-osk="1" rows="3" placeholder="# Optional extra PowerShell commands run on first logon" style="width:100%;padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font-family:monospace;font-size:12px"></textarea>
+    </div>
+
+    <div style="padding:10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border);margin-bottom:10px">
+      <div style="font-size:13px;font-weight:700;margin-bottom:6px">Encryption Passphrase (required to unlock when building sticks)</div>
+      <div class="grid2" style="gap:8px">
+        <div class="row" style="flex-wrap:nowrap">
+          <input type="password" id="cb-enc-p1" data-osk="1" placeholder="Passphrase (min 4 chars)" style="flex:1;min-width:0" autocomplete="new-password">
+          <button type="button" class="btn sm" onclick="const e=document.getElementById('cb-enc-p1');e.type=e.type==='password'?'text':'password'">Show</button>
+        </div>
+        <input type="password" id="cb-enc-p2" data-osk="1" placeholder="Confirm passphrase" style="width:100%" autocomplete="new-password">
+      </div>
+    </div>
+
+    <div id="cb-msg" style="min-height:22px;margin-bottom:10px;font-size:13px"></div>
+    <div style="display:grid;grid-template-columns:1fr 2fr;gap:10px;margin-bottom:14px">
+      <button type="button" class="btn" onclick="closeCustomBuilder()">Cancel</button>
+      <button type="button" class="btn primary" id="cb-save-btn" onclick="saveCustomPayload()">Encrypt &amp; Save Custom Payload</button>
+    </div>
+
+    <div style="border-top:1px solid var(--border);padding-top:10px">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+        <span style="font-size:13px;font-weight:700;color:var(--muted)">Transfer Sealed .enc Between Kiosks (USB)</span>
+        <button type="button" class="btn sm" onclick="loadCustomUsbList()">Refresh USB</button>
+      </div>
+      <div id="cb-usb-list" style="font-size:13px;color:var(--muted)">Click Refresh USB to export/import CustomPayload.tar.gz.enc.</div>
+    </div>
+  </div>
+</div>
 
 <!-- Custom Payload Passphrase Modal (touch-keyboard compatible) -->
 <div id="custom-pass-modal" style="display:none;position:fixed;inset:0;z-index:1800;background:rgba(0,0,0,.65);align-items:center;justify-content:center;padding:16px">
@@ -1170,8 +1292,116 @@ document.addEventListener('keydown', e => {
   if (modal && modal.style.display === 'flex') {
     if (e.key === 'Escape') { e.preventDefault(); cancelCustomPass(); }
     else if (e.key === 'Enter') { e.preventDefault(); submitCustomPass(); }
+    return;
+  }
+  const bmod = document.getElementById('custom-builder-modal');
+  if (bmod && bmod.style.display === 'flex' && e.key === 'Escape') {
+    e.preventDefault(); closeCustomBuilder();
   }
 });
+
+function openCustomBuilder(){
+  document.getElementById('cb-msg').innerHTML = '';
+  document.getElementById('cb-enc-p1').value = '';
+  document.getElementById('cb-enc-p2').value = '';
+  document.getElementById('cb-load-row').style.display = customEncrypted ? 'flex' : 'none';
+  document.getElementById('custom-builder-modal').style.display = 'flex';
+  loadCustomUsbList();
+}
+function closeCustomBuilder(){
+  document.getElementById('custom-builder-modal').style.display = 'none';
+  document.getElementById('cb-enc-p1').value = '';
+  document.getElementById('cb-enc-p2').value = '';
+}
+async function loadExistingCustom(){
+  const pw = await promptCustomPassphrase();
+  if (pw === null) return;
+  const msg = document.getElementById('cb-msg');
+  msg.innerHTML = '<span class="badge amber">Loading sealed payload settings…</span>';
+  try {
+    const r = await api('/api/custom/load', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({passphrase: pw})});
+    const m = r.meta || {};
+    document.getElementById('cb-wifi-ssid').value = m.wifi_ssid || '';
+    document.getElementById('cb-wifi-pass').value = m.wifi_pass || '';
+    document.getElementById('cb-script-url').value = m.script_url || '';
+    document.getElementById('cb-user').value = m.local_user || '';
+    document.getElementById('cb-user-pass').value = m.local_pass || '';
+    document.getElementById('cb-cname').value = m.computer_name || '';
+    document.getElementById('cb-tz').value = m.timezone || 'Eastern Standard Time';
+    document.getElementById('cb-skip-oobe').checked = m.skip_oobe !== false;
+    document.getElementById('cb-ssh-pub').value = m.ssh_pubkey || '';
+    document.getElementById('cb-custom-ps').value = m.custom_ps || '';
+    const wset = new Set(m.winget_apps || []);
+    document.querySelectorAll('.cb-wg').forEach(el => { el.checked = wset.has(el.value); });
+    document.getElementById('cb-enc-p1').value = pw;
+    document.getElementById('cb-enc-p2').value = pw;
+    msg.innerHTML = '<span class="badge green">Loaded existing custom payload settings. Edit and save to re-seal.</span>';
+  } catch(e) {
+    msg.innerHTML = `<span class="badge amber">${esc(e.message)}</span>`;
+  }
+}
+async function saveCustomPayload(){
+  const msg = document.getElementById('cb-msg');
+  const btn = document.getElementById('cb-save-btn');
+  const p1 = document.getElementById('cb-enc-p1').value || '';
+  const p2 = document.getElementById('cb-enc-p2').value || '';
+  if (p1.length < 4) { msg.innerHTML = '<span class="badge red">Passphrase must be at least 4 characters.</span>'; return; }
+  if (p1 !== p2) { msg.innerHTML = '<span class="badge red">Passphrases do not match.</span>'; return; }
+  const winget_apps = Array.from(document.querySelectorAll('.cb-wg:checked')).map(el => el.value);
+  const cfg = {
+    wifi_ssid: document.getElementById('cb-wifi-ssid').value.trim(),
+    wifi_pass: document.getElementById('cb-wifi-pass').value,
+    script_url: document.getElementById('cb-script-url').value.trim(),
+    winget_apps,
+    local_user: document.getElementById('cb-user').value.trim(),
+    local_pass: document.getElementById('cb-user-pass').value,
+    computer_name: document.getElementById('cb-cname').value.trim(),
+    timezone: document.getElementById('cb-tz').value,
+    skip_oobe: document.getElementById('cb-skip-oobe').checked,
+    ssh_pubkey: document.getElementById('cb-ssh-pub').value.trim(),
+    custom_ps: document.getElementById('cb-custom-ps').value,
+  };
+  if (customEncrypted && !confirm('Overwrite the existing encrypted CustomPayload.tar.gz.enc on this Kiosk?')) return;
+  btn.disabled = true;
+  msg.innerHTML = '<span class="badge amber">Encrypting custom payload (AES-256)…</span>';
+  try {
+    const r = await api('/api/custom/build', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({cfg, passphrase: p1})});
+    msg.innerHTML = `<span class="badge green">Sealed CustomPayload.tar.gz.enc (${r.size_kb} KB) — ready to include on sticks!</span>`;
+    loadSys();
+    setTimeout(() => { btn.disabled = false; }, 600);
+  } catch(e) {
+    msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+    btn.disabled = false;
+  }
+}
+async function loadCustomUsbList(){
+  const el = document.getElementById('cb-usb-list');
+  try {
+    const list = await api('/api/export/usb');
+    if (!list.length) {
+      el.innerHTML = '<span style="color:var(--muted)">No removable FAT32/exFAT/NTFS USB drive plugged in.</span>';
+      return;
+    }
+    el.innerHTML = list.map(u => `<div class="row" style="justify-content:space-between;padding:6px 8px;background:var(--panel2);border-radius:8px;margin-bottom:6px">
+      <span><b>${esc(u.label)}</b> (${esc(u.path)} · ${u.size_gb} GB ${esc(u.fstype.toUpperCase())})</span>
+      <div class="row" style="gap:6px">
+        ${customEncrypted ? `<button type="button" class="btn sm" onclick="customUsbAction('export','${esc(u.path)}')">Export .enc</button>` : ''}
+        <button type="button" class="btn sm primary" onclick="customUsbAction('import','${esc(u.path)}')">Import .enc</button>
+      </div>
+    </div>`).join('');
+  } catch(e) { el.textContent = e.message; }
+}
+async function customUsbAction(dir, part){
+  const msg = document.getElementById('cb-msg');
+  msg.innerHTML = `<span class="badge amber">${dir === 'export' ? 'Exporting' : 'Importing'} CustomPayload.tar.gz.enc…</span>`;
+  try {
+    const r = await api('/api/custom/' + dir + '-usb', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({part})});
+    msg.innerHTML = `<span class="badge green">${dir === 'export' ? 'Exported' : 'Imported'} CustomPayload.tar.gz.enc (${r.size_mb} MB) — USB unmounted &amp; safe to unplug!</span>`;
+    if (dir === 'import') { loadSys(); document.getElementById('cb-load-row').style.display = 'flex'; }
+  } catch(e) {
+    msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+  }
+}
 
 async function confirmBuild(){
   if(!selectedDisk) return alert('Select an eligible USB disk first.');
@@ -1879,6 +2109,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True})
             if p == "/api/build/verify-custom":
                 return self._json(200, sb.verify_custom_passphrase(body.get("passphrase", "")))
+            if p == "/api/custom/build":
+                return self._json(200, cp.build_encrypted_payload(
+                    body.get("cfg") or {},
+                    body.get("passphrase", ""),
+                    delete_plaintext=bool(body.get("delete_plaintext", False)),
+                ))
+            if p == "/api/custom/load":
+                return self._json(200, cp.load_encrypted_payload_meta(body.get("passphrase", "")))
+            if p == "/api/custom/export-usb":
+                return self._json(200, cp.export_enc_to_usb(body.get("part", "")))
+            if p == "/api/custom/import-usb":
+                return self._json(200, cp.import_enc_from_usb(body.get("part", "")))
             if p == "/api/build/start":
                 dev = body.get("dev", "")
                 variant = body.get("variant", "standard")
