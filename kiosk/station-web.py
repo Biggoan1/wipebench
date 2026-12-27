@@ -792,7 +792,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
 <!-- Custom Payload Passphrase Modal (touch-keyboard compatible) -->
 <div id="custom-pass-modal" style="display:none;position:fixed;inset:0;z-index:1800;background:rgba(0,0,0,.65);align-items:center;justify-content:center;padding:16px">
   <div class="card" style="width:100%;max-width:460px;margin:0;box-shadow:0 16px 40px rgba(0,0,0,.45)">
-    <h2 style="margin-bottom:8px"><span>&#128274; Unlock Custom Payload</span></h2>
+    <h2 style="margin-bottom:8px"><span style="display:inline-flex;align-items:center;gap:6px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Unlock Custom Payload</span></h2>
     <div style="color:var(--muted);font-size:14px;margin-bottom:12px">
       Enter the passphrase to decrypt the AES-256 custom payload directly onto the USB stick. Verified before any disk changes.
     </div>
@@ -1628,7 +1628,9 @@ async function loadSys(){
       if (!vinfo.has_custom) document.getElementById('b-custom').checked = false;
     }
     if (lblCustomTxt) {
-      lblCustomTxt.textContent = customEncrypted ? '🔒 Include Custom Payload' : 'Include Custom Payload';
+      lblCustomTxt.innerHTML = customEncrypted
+        ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Include Custom Payload'
+        : 'Include Custom Payload';
     }
     document.getElementById('sys-kv').innerHTML = `
       <div class="k">Host</div><div class="v">${esc(s.hostname)} (${esc(s.host_model)} · SN ${esc(s.host_serial)})</div>
