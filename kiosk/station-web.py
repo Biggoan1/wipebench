@@ -770,10 +770,10 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         <h2><span>Kiosk Health, Updates &amp; Power</span></h2>
         <div class="kv" id="sys-kv"></div>
         <div id="git-upd-msg" style="margin-top:8px;font-size:14px"></div>
-        <div class="row" style="margin-top:12px">
-          <button class="btn primary" id="btn-git-upd" style="flex:1" onclick="gitUpdateKiosk()">Update Kiosk from Git</button>
-          <button class="btn amber" style="flex:1" onclick="powerAction('reboot')">Reboot Kiosk</button>
-          <button class="btn danger" style="flex:1" onclick="powerAction('poweroff')">Shut Down Kiosk</button>
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;align-items:stretch;margin-top:12px">
+          <button class="btn primary" id="btn-git-upd" style="width:100%;height:100%;text-align:center" onclick="gitUpdateKiosk()">Update Kiosk from Git</button>
+          <button class="btn amber" style="width:100%;height:100%;text-align:center" onclick="powerAction('reboot')">Reboot Kiosk</button>
+          <button class="btn danger" style="width:100%;height:100%;text-align:center" onclick="powerAction('poweroff')">Shut Down Kiosk</button>
         </div>
       </div>
     </div>
