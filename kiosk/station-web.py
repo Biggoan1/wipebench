@@ -639,7 +639,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
             </select>
           </div>
           <div class="row">
-            <label class="chk"><input type="checkbox" id="b-custom"> Include Custom Payload</label>
+            <label class="chk" id="lbl-custom" style="display:none"><input type="checkbox" id="b-custom"> <span id="lbl-custom-txt">Include Custom Payload</span></label>
             <label class="chk"><input type="checkbox" id="b-skippay"> Skip Payload (WinPE + Linux only)</label>
             <label class="chk"><input type="checkbox" id="b-upgwim"> Update install.wim on Upgrade</label>
           </div>
@@ -788,6 +788,25 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
     </div>
   </section>
 </main>
+
+<!-- Custom Payload Passphrase Modal (touch-keyboard compatible) -->
+<div id="custom-pass-modal" style="display:none;position:fixed;inset:0;z-index:1800;background:rgba(0,0,0,.65);align-items:center;justify-content:center;padding:16px">
+  <div class="card" style="width:100%;max-width:460px;margin:0;box-shadow:0 16px 40px rgba(0,0,0,.45)">
+    <h2 style="margin-bottom:8px"><span>&#128274; Unlock Custom Payload</span></h2>
+    <div style="color:var(--muted);font-size:14px;margin-bottom:12px">
+      Enter the passphrase to decrypt the AES-256 custom payload directly onto the USB stick. Verified before any disk changes.
+    </div>
+    <div class="row" style="margin-bottom:10px">
+      <input type="password" id="cp-pass" data-osk="1" placeholder="Custom payload passphrase" style="flex:1" autocomplete="off">
+      <button type="button" class="btn sm" onclick="const e=document.getElementById('cp-pass');e.type=e.type==='password'?'text':'password'">Show</button>
+    </div>
+    <div id="cp-err" style="min-height:20px;margin-bottom:10px;font-size:13px"></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <button type="button" class="btn" onclick="cancelCustomPass()">Cancel</button>
+      <button type="button" class="btn primary" id="cp-ok" onclick="submitCustomPass()">Verify &amp; Continue</button>
+    </div>
+  </div>
+</div>
 
 <!-- On-Screen Touch Keyboard for tablet mode -->
 <div id="osk">
@@ -1105,6 +1124,55 @@ function scrollToBuildLog(){
   const el = document.getElementById('card-build-log');
   if(el) el.scrollIntoView({behavior:'smooth', block:'start'});
 }
+let customEncrypted = false;
+let _cpResolve = null;
+
+function promptCustomPassphrase(){
+  return new Promise(resolve => {
+    _cpResolve = resolve;
+    const modal = document.getElementById('custom-pass-modal');
+    const inp = document.getElementById('cp-pass');
+    const err = document.getElementById('cp-err');
+    inp.value = '';
+    inp.type = 'password';
+    err.innerHTML = '';
+    document.getElementById('cp-ok').disabled = false;
+    modal.style.display = 'flex';
+    setTimeout(() => inp.focus(), 50);
+  });
+}
+function cancelCustomPass(){
+  document.getElementById('custom-pass-modal').style.display = 'none';
+  document.getElementById('cp-pass').value = '';
+  if (_cpResolve) { const r = _cpResolve; _cpResolve = null; r(null); }
+}
+async function submitCustomPass(){
+  const inp = document.getElementById('cp-pass');
+  const err = document.getElementById('cp-err');
+  const okBtn = document.getElementById('cp-ok');
+  const pw = inp.value || '';
+  if (!pw) { err.innerHTML = '<span class="badge red">Passphrase required.</span>'; return; }
+  okBtn.disabled = true;
+  err.innerHTML = '<span class="badge amber">Verifying passphrase…</span>';
+  try {
+    await api('/api/build/verify-custom', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({passphrase: pw})});
+    document.getElementById('custom-pass-modal').style.display = 'none';
+    inp.value = '';
+    if (_cpResolve) { const r = _cpResolve; _cpResolve = null; r(pw); }
+  } catch(e) {
+    err.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+    okBtn.disabled = false;
+    inp.focus();
+  }
+}
+document.addEventListener('keydown', e => {
+  const modal = document.getElementById('custom-pass-modal');
+  if (modal && modal.style.display === 'flex') {
+    if (e.key === 'Escape') { e.preventDefault(); cancelCustomPass(); }
+    else if (e.key === 'Enter') { e.preventDefault(); submitCustomPass(); }
+  }
+});
+
 async function confirmBuild(){
   if(!selectedDisk) return alert('Select an eligible USB disk first.');
   const d = disksCache.find(x=>x.path===selectedDisk);
@@ -1112,10 +1180,16 @@ async function confirmBuild(){
   const drivers = document.getElementById('b-drivers').value;
   const custom = document.getElementById('b-custom').checked;
   const skippay = document.getElementById('b-skippay').checked;
-  if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers})?`)) return;
+  let customPass = '';
+  if (custom && !skippay && customEncrypted) {
+    const pw = await promptCustomPassphrase();
+    if (pw === null) return;
+    customPass = pw;
+  }
+  if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers}${custom?', +Custom Payload':''})?`)) return;
   try {
     await api('/api/build/start', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_custom:custom, skip_payload:skippay})});
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_custom:custom, custom_passphrase:customPass, skip_payload:skippay})});
     pollJob();
     scrollToBuildLog();
   } catch(e){ alert(e.message); }
@@ -1126,6 +1200,13 @@ async function confirmUpgrade(){
   const variant = document.getElementById('b-variant').value;
   const drivers = document.getElementById('b-drivers').value;
   const upgWim = document.getElementById('b-upgwim').checked;
+  const custom = document.getElementById('b-custom').checked;
+  let customPass = '';
+  if (custom && customEncrypted) {
+    const pw = await promptCustomPassphrase();
+    if (pw === null) return;
+    customPass = pw;
+  }
   let chk = null;
   try {
     chk = await api('/api/build/check-stick', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -1135,16 +1216,16 @@ async function confirmUpgrade(){
   }
   let msg;
   if (chk && chk.up_to_date) {
-    msg = `Stick ${d.path} (${d.model}) is ALREADY on the latest version (v${chk.stick_version} · build ${chk.stick_build}, ${variant}).\n\nClick OK to still sync P1/Tools/Kiosk/Drivers (${drivers}) — the 8 GiB Linux reflash will be skipped — or Cancel to skip.`;
+    msg = `Stick ${d.path} (${d.model}) is ALREADY on the latest version (v${chk.stick_version} · build ${chk.stick_build}, ${variant}).\n\nClick OK to still sync P1/Tools/Kiosk/Drivers (${drivers}${custom?', +Custom Payload':''}) — the 8 GiB Linux reflash will be skipped — or Cancel to skip.`;
   } else {
     const cur = (chk && chk.stick_version) ? `v${chk.stick_version} (${chk.stick_build})` : 'older / unknown';
     const lat = chk ? `v${chk.kiosk_version} (${chk.kiosk_build})` : 'latest';
-    msg = `Update available on ${d.path} (${d.model}):\n  Stick: ${cur}\n  Kiosk: ${lat}\n\nUpgrade in-place? Updates WinPE/GRUB + Linux (${variant}) + Tools + Kiosk + Drivers (${drivers}) while keeping Evidence/.`;
+    msg = `Update available on ${d.path} (${d.model}):\n  Stick: ${cur}\n  Kiosk: ${lat}\n\nUpgrade in-place? Updates WinPE/GRUB + Linux (${variant}) + Tools + Kiosk + Drivers (${drivers}${custom?', +Custom Payload':''}) while keeping Evidence/.`;
   }
   if(!confirm(msg)) return;
   try {
     await api('/api/build/upgrade', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_wim:upgWim, include_kiosk:true})});
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_wim:upgWim, include_kiosk:true, include_custom:custom, custom_passphrase:customPass})});
     pollJob();
     scrollToBuildLog();
   } catch(e){ alert(e.message); }
@@ -1538,6 +1619,17 @@ async function loadSys(){
     const ips = (net.interfaces||[]).filter(i=>i.ips.length).map(i=>`${i.kind==='wifi'?'WiFi':'Eth'}:${i.ips[0].split('/')[0]}`).join(' · ');
     document.getElementById('p-ip').textContent = ips || 'Offline';
     document.getElementById('p-ip').className = 'pill ' + (ips ? 'ok' : 'warn');
+    const vinfo = s.variants || {};
+    const lblCustom = document.getElementById('lbl-custom');
+    const lblCustomTxt = document.getElementById('lbl-custom-txt');
+    customEncrypted = !!vinfo.custom_encrypted;
+    if (lblCustom) {
+      lblCustom.style.display = vinfo.has_custom ? '' : 'none';
+      if (!vinfo.has_custom) document.getElementById('b-custom').checked = false;
+    }
+    if (lblCustomTxt) {
+      lblCustomTxt.textContent = customEncrypted ? '🔒 Include Custom Payload' : 'Include Custom Payload';
+    }
     document.getElementById('sys-kv').innerHTML = `
       <div class="k">Host</div><div class="v">${esc(s.hostname)} (${esc(s.host_model)} · SN ${esc(s.host_serial)})</div>
       <div class="k">Kiosk Build</div><div class="v">${esc(s.version_str || '')}</div>
@@ -1783,18 +1875,24 @@ class Handler(BaseHTTPRequestHandler):
                     ),
                 )
                 return self._json(200, {"ok": True})
+            if p == "/api/build/verify-custom":
+                return self._json(200, sb.verify_custom_passphrase(body.get("passphrase", "")))
             if p == "/api/build/start":
                 dev = body.get("dev", "")
                 variant = body.get("variant", "standard")
                 drivers_mode = body.get("drivers_mode", "full")
                 include_custom = bool(body.get("include_custom", False))
+                custom_passphrase = body.get("custom_passphrase", "")
                 skip_payload = bool(body.get("skip_payload", False))
+                if include_custom and not skip_payload:
+                    sb.verify_custom_passphrase(custom_passphrase)
                 _start_job(
                     "build",
                     f"Build WipeBench ({variant}, {drivers_mode}) on {dev}",
                     lambda: sb.build_stick(
                         dev, variant=variant, drivers_mode=drivers_mode,
-                        include_custom=include_custom, skip_payload=skip_payload,
+                        include_custom=include_custom, custom_passphrase=custom_passphrase,
+                        skip_payload=skip_payload,
                         log_cb=_job_log, progress_cb=_job_prog,
                     ),
                 )
@@ -1811,13 +1909,18 @@ class Handler(BaseHTTPRequestHandler):
                 drivers_mode = body.get("drivers_mode", "full")
                 include_wim = bool(body.get("include_wim", False))
                 include_kiosk = bool(body.get("include_kiosk", True))
+                include_custom = bool(body.get("include_custom", False))
+                custom_passphrase = body.get("custom_passphrase", "")
                 force_p2 = bool(body.get("force_p2", False))
+                if include_custom:
+                    sb.verify_custom_passphrase(custom_passphrase)
                 _start_job(
                     "upgrade",
                     f"Upgrade WipeBench Stick ({variant}, {drivers_mode}) on {dev}",
                     lambda: sb.upgrade_stick(
                         dev, variant=variant, drivers_mode=drivers_mode,
                         include_wim=include_wim, include_kiosk=include_kiosk,
+                        include_custom=include_custom, custom_passphrase=custom_passphrase,
                         force_p2=force_p2,
                         log_cb=_job_log, progress_cb=_job_prog,
                     ),
