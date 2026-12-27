@@ -353,6 +353,7 @@ def sys_info():
         "disk_used_gb": round(du.used / (1024 ** 3), 1),
         "disk_free_gb": round(du.free / (1024 ** 3), 1),
         "killdisk_ready": dw.has_killdisk(),
+        "wipe_policy": dw.load_wipe_policy(),
         "cert_count": cert_count,
         "net": net,
         "variants": sb.list_variants(),
@@ -777,6 +778,42 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
           <button class="btn danger" style="width:100%;height:100%;text-align:center" onclick="powerAction('poweroff')">Shut Down Kiosk</button>
         </div>
       </div>
+    </div>
+    <div class="card">
+      <h2><span>Wipe Method Policy (Dock Wipe &amp; WipeBench 2.0)</span></h2>
+      <div class="grid2" style="gap:10px;margin-bottom:10px">
+        <div>
+          <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Erase Strategy</div>
+          <select id="wp-strategy" style="width:100%">
+            <option value="firmware_first">Firmware Purge first, then Overwrite fallback (Recommended — fastest)</option>
+            <option value="overwrite_only">Always Overwrite with nwipe (skip NVMe/SATA firmware sanitize)</option>
+          </select>
+        </div>
+        <div>
+          <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Overwrite Method (nwipe)</div>
+          <select id="wp-method" style="width:100%">
+            <option value="zero">NIST 800-88 Clear — 1-Pass Zeros (Recommended)</option>
+            <option value="one">1-Pass Ones (0xFF)</option>
+            <option value="random">1-Pass PRNG Random Stream</option>
+            <option value="dodshort">DoD 5220.22-M Short (3-Pass)</option>
+            <option value="dod">DoD 5220.22-M (7-Pass)</option>
+            <option value="ops2">RCMP TSSIT OPS-II (7-Pass)</option>
+            <option value="gutmann">Gutmann (35-Pass)</option>
+          </select>
+        </div>
+      </div>
+      <div class="row" style="align-items:flex-end;gap:10px">
+        <div style="flex:1;min-width:220px">
+          <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Read-Back Verification</div>
+          <select id="wp-verify" style="width:100%">
+            <option value="last">Verify final pass (Recommended — NIST 800-88)</option>
+            <option value="all">Verify every pass (slower)</option>
+            <option value="off">No read-back verify (fastest)</option>
+          </select>
+        </div>
+        <button type="button" class="btn primary" onclick="saveWipePolicy()">Save Wipe Method</button>
+      </div>
+      <div id="wp-msg" style="margin-top:8px;font-size:13px"></div>
     </div>
     <div class="card">
       <h2><span>Full Wipe History</span></h2>
@@ -1816,6 +1853,21 @@ async function doUsbExport(part){
     msg.innerHTML = `<span class="badge green">Copied ${r.files_copied} file(s) (${r.total_kb} KB) to ${esc(r.label)}\\${esc(r.folder)} — Unmounted &amp; safe to unplug USB!</span>`;
   } catch(e){ msg.innerHTML = `<span class="badge red">Export failed: ${esc(e.message)}</span>`; }
 }
+async function saveWipePolicy(){
+  const msg = document.getElementById('wp-msg');
+  const firmware_purge_first = document.getElementById('wp-strategy').value === 'firmware_first';
+  const overwrite_method = document.getElementById('wp-method').value;
+  const verify_mode = document.getElementById('wp-verify').value;
+  msg.innerHTML = '<span class="badge amber">Saving wipe policy…</span>';
+  try {
+    const r = await api('/api/system/wipe-policy', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({firmware_purge_first, overwrite_method, verify_mode})});
+    msg.innerHTML = `<span class="badge green">Saved: ${esc(r.firmware_purge_first ? 'Firmware Purge → ' : 'Always Overwrite: ')}${esc(r.method_label)} (verify=${esc(r.verify_mode)})</span>`;
+    loadSys();
+  } catch(e) {
+    msg.innerHTML = `<span class="badge red">Save failed: ${esc(e.message)}</span>`;
+  }
+}
 async function powerAction(action){
   if(!confirm(`Are you sure you want to ${action === 'reboot' ? 'REBOOT' : 'SHUT DOWN'} the WipeBench Kiosk?`)) return;
   try { await api('/api/system/' + action, {method:'POST'}); alert(action === 'reboot' ? 'Rebooting…' : 'Shutting down…'); }
@@ -1901,13 +1953,25 @@ async function loadSys(){
         ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Include Custom Payload'
         : 'Include Custom Payload';
     }
+    const wp = s.wipe_policy || {};
+    const wpStrat = document.getElementById('wp-strategy');
+    const wpMeth = document.getElementById('wp-method');
+    const wpVer = document.getElementById('wp-verify');
+    if (wpStrat && document.activeElement !== wpStrat) wpStrat.value = (wp.firmware_purge_first === false) ? 'overwrite_only' : 'firmware_first';
+    if (wpMeth && document.activeElement !== wpMeth && wp.overwrite_method) wpMeth.value = wp.overwrite_method;
+    if (wpVer && document.activeElement !== wpVer && wp.verify_mode) wpVer.value = wp.verify_mode;
+    const kdPill = document.getElementById('p-kd');
+    if (kdPill && wp.method_short) {
+      kdPill.textContent = s.killdisk_ready ? `Wipe: ${wp.firmware_purge_first === false ? 'Overwrite · ' : 'Purge→'}${wp.method_short}` : 'Wipe: Missing nwipe';
+      kdPill.className = 'pill ' + (s.killdisk_ready ? 'ok' : 'warn');
+    }
     document.getElementById('sys-kv').innerHTML = `
       <div class="k">Host</div><div class="v">${esc(s.hostname)} (${esc(s.host_model)} · SN ${esc(s.host_serial)})</div>
       <div class="k">Kiosk Build</div><div class="v">${esc(s.version_str || '')}</div>
       <div class="k">Git Source</div><div class="v">${esc((s.brand && s.brand.git_repo_url) || '')} (${esc((s.brand && s.brand.git_branch) || 'main')})</div>
       <div class="k">Network</div><div class="v">${esc(ips || 'Offline')} ${net.wifi&&net.wifi.connected?'('+esc(net.wifi.ssid)+')':''}</div>
       <div class="k">NVMe Storage</div><div class="v">${s.disk_used_gb} GB used / ${s.disk_free_gb} GB free (${s.disk_total_gb} GB total)</div>
-      <div class="k">Overwrite Engine</div><div class="v">${s.killdisk_ready?'nwipe Ready (NIST 800-88 Rev. 1 Clear)':'Missing'}</div>
+      <div class="k">Wipe Policy</div><div class="v">${s.killdisk_ready ? esc((wp.firmware_purge_first===false?'Always Overwrite: ':'Firmware Purge → ') + (wp.method_label||'NIST 800-88 Clear') + ' (verify=' + (wp.verify_mode||'last') + ')') : 'nwipe Missing'}</div>
       <div class="k">Certificates</div><div class="v">${s.cert_count} file(s) ready for USB export</div>
       <div class="k">Image Set</div><div class="v">${(s.variants.variants||[]).map(v=>v.variant).join(', ')||'syncing'} · WinPE:${s.variants.has_winpe?'OK':'no'} · WIM:${s.variants.install_wim_gb}GB</div>`;
   } catch(e){}
@@ -2305,6 +2369,12 @@ class Handler(BaseHTTPRequestHandler):
                     lambda: wm.download_and_update_wim(log_cb=_job_log, progress_cb=_job_prog),
                 )
                 return self._json(200, {"ok": True})
+            if p == "/api/system/wipe-policy":
+                return self._json(200, dw.save_wipe_policy(
+                    firmware_purge_first=bool(body.get("firmware_purge_first", True)),
+                    overwrite_method=body.get("overwrite_method", "zero"),
+                    verify_mode=body.get("verify_mode", "last"),
+                ))
             if p == "/api/system/git-update":
                 res = git_self_update(force=bool(body.get("force", False)))
                 if res.get("restarting"):
