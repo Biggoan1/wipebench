@@ -157,8 +157,126 @@ def inspect_stick(dev, variant="standard"):
     }
 
 
-def list_disks():
-    """List block disks with safety classification for Build Stick & Sync Drivers."""
+_SMART_CACHE = {}
+_SMART_TTL_S = 60.0
+
+
+def _disk_has_mounts(disk_entry, path):
+    """Return True if disk or any of its partitions is currently mounted (lsblk + /proc/mounts)."""
+    if disk_entry.get("mountpoint"):
+        return True
+    for c in disk_entry.get("children") or []:
+        if c.get("mountpoint"):
+            return True
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                src = line.split(" ", 1)[0]
+                if src == path or src.startswith(path):
+                    rest = src[len(path):]
+                    if not rest or rest[0].isdigit() or rest.startswith("p"):
+                        return True
+    except OSError:
+        pass
+    return False
+
+
+def _parse_smart_json(data):
+    """Extract NVMe/SATA health metrics + real drive model/serial from smartctl -j JSON."""
+    out = {}
+    if not isinstance(data, dict):
+        return out
+    model = (data.get("model_name") or "").strip()
+    serial = (data.get("serial_number") or "").strip()
+    if model:
+        out["nvme_model"] = model
+    if serial:
+        out["nvme_serial"] = serial
+
+    nv = data.get("nvme_smart_health_information_log")
+    if isinstance(nv, dict) and nv:
+        if nv.get("percentage_used") is not None:
+            out["percent_used"] = int(nv["percentage_used"])
+        if nv.get("power_on_hours") is not None:
+            out["power_on_hours"] = int(nv["power_on_hours"])
+        if nv.get("temperature") is not None:
+            out["temperature_c"] = int(nv["temperature"])
+        if nv.get("available_spare") is not None:
+            out["available_spare"] = int(nv["available_spare"])
+        return out
+
+    # SATA SSD fallback over SAT passthrough
+    ata_table = ((data.get("ata_smart_attributes") or {}).get("table")) or []
+    for attr in ata_table:
+        aname = (attr.get("name") or "").strip()
+        if aname in ("Percentage_Used_Endurance", "Percent_Lifetime_Used"):
+            raw_v = (attr.get("raw") or {}).get("value")
+            if raw_v is not None and 0 <= int(raw_v) <= 255:
+                out["percent_used"] = int(raw_v)
+                break
+        if aname in ("Percent_Lifetime_Remain", "Media_Wearout_Indicator", "SSD_Life_Left", "Wear_Leveling_Count"):
+            val = attr.get("value")
+            if val is not None and 0 <= int(val) <= 100:
+                out["percent_used"] = max(0, min(100, 100 - int(val)))
+                break
+    poh = (data.get("power_on_time") or {}).get("hours")
+    if poh is not None:
+        out["power_on_hours"] = int(poh)
+    temp = (data.get("temperature") or {}).get("current")
+    if temp is not None:
+        out["temperature_c"] = int(temp)
+    return out
+
+
+def _probe_usb_smart(path, vid, cache_key, disk_mounted=False, job_running=False, force=False):
+    """Read SMART wear/health for an IDLE, UNMOUNTED USB disk.
+
+    Hard UAS safety rule: Realtek RTL9210B-CG aborts its UAS queue if vendor passthrough
+    CDBs collide with active I/O. Never call smartctl while a job is running or any
+    partition on this disk is mounted; return cached data instead.
+    """
+    now = time.time()
+    cached = _SMART_CACHE.get(cache_key)
+    if job_running or disk_mounted:
+        return dict(cached[1]) if cached else {}
+    if cached and (not force) and (now - cached[0] < _SMART_TTL_S):
+        return dict(cached[1])
+    smartctl = shutil.which("smartctl") or "/usr/sbin/smartctl"
+    if not os.path.exists(smartctl):
+        return {}
+
+    v = (vid or "").lower()
+    if v == "0bda":
+        dtypes = ["sntrealtek"]
+    elif v == "174c":
+        dtypes = ["sntasmedia", "sat"]
+    elif v == "152d":
+        dtypes = ["sntjmicron", "sat"]
+    else:
+        dtypes = ["sat"]
+
+    parsed = {}
+    for dt in dtypes:
+        try:
+            r = subprocess.run(
+                [smartctl, "-d", dt, "-A", "-i", "-j", path],
+                capture_output=True, text=True, timeout=4,
+            )
+            if not (r.stdout or "").strip():
+                continue
+            data = json.loads(r.stdout)
+            cand = _parse_smart_json(data)
+            if cand.get("percent_used") is not None or cand.get("nvme_model"):
+                parsed = cand
+                break
+        except Exception:
+            continue
+    _SMART_CACHE[cache_key] = (now, parsed)
+    return dict(parsed)
+
+
+def list_disks(job_running=False, force_smart=False):
+    """List block disks with safety classification and idle-only SMART health for Build Stick."""
     protected = _boot_disks()
     out = subprocess.check_output(
         ["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,TRAN,MODEL,SERIAL,RM,MOUNTPOINT,TYPE,FSTYPE,LABEL,VENDOR"],
@@ -182,13 +300,23 @@ def list_disks():
         children = d.get("children") or []
         labels = [c.get("label") or "" for c in children]
         is_wipebench = ("WIPEBENCHNTFS" in labels) or ("WINPE" in labels)
+        disk_mounted = _disk_has_mounts(d, path)
         stick_ver, stick_build = "", ""
         linux_up_to_date = False
-        if is_wipebench and is_usb and (not is_boot) and (not is_dock) and len(children) >= 2:
+        if is_wipebench and is_usb and (not is_boot) and (not is_dock) and len(children) >= 2 and (not job_running):
             p2_path = children[1].get("path") or ""
             stick_ver, stick_build = _read_ext4_version(p2_path)
             linux_up_to_date = bool(stick_ver) and (stick_ver == wbver.VERSION) and (stick_build == wbver.BUILD)
         eligible = is_usb and (not is_boot) and (not is_dock) and size >= 20 * (1024 ** 3)
+        smart = {}
+        if eligible and name.startswith("sd"):
+            ck = (path, size, vid or "", pid or "", (d.get("serial") or "").strip())
+            smart = _probe_usb_smart(
+                path, vid, ck,
+                disk_mounted=disk_mounted,
+                job_running=job_running,
+                force=force_smart,
+            )
         reason = ""
         if is_boot:
             reason = "PROTECTED (boot/system disk)"
@@ -207,6 +335,12 @@ def list_disks():
             "vendor": (d.get("vendor") or "").strip(),
             "model": (d.get("model") or "").strip(),
             "serial": (d.get("serial") or "").strip(),
+            "nvme_model": smart.get("nvme_model", ""),
+            "nvme_serial": smart.get("nvme_serial", ""),
+            "percent_used": smart.get("percent_used"),
+            "power_on_hours": smart.get("power_on_hours"),
+            "temperature_c": smart.get("temperature_c"),
+            "available_spare": smart.get("available_spare"),
             "usb_id": f"{vid}:{pid}" if vid else "",
             "is_boot": is_boot,
             "is_dock": is_dock,
