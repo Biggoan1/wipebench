@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -e
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+export WLR_NO_HARDWARE_CURSORS=1
+
+# Auto-detect native display width from DRM so the kiosk scales cleanly on
+# Toughbook CF-33 (2160x1440), Dell Precision 5470 (1920x1200 / 2560x1600),
+# 4K laptops, or standard 1080p monitors without hardcoding output names.
+SCALE="1"
+NATIVE_W=0
+for m in /sys/class/drm/card*-*/modes; do
+  [ -r "$m" ] || continue
+  st="$(dirname "$m")/status"
+  if [ -r "$st" ] && [ "$(cat "$st" 2>/dev/null)" = "connected" ]; then
+    first="$(head -n 1 "$m" 2>/dev/null || true)"
+    w="${first%%x*}"
+    if [[ "$w" =~ ^[0-9]+$ ]] && [ "$w" -gt "$NATIVE_W" ]; then
+      NATIVE_W="$w"
+    fi
+  fi
+done
+if [ "$NATIVE_W" -ge 3400 ]; then
+  SCALE="2.5"
+elif [ "$NATIVE_W" -ge 2000 ]; then
+  SCALE="2"
+elif [ "$NATIVE_W" -ge 1800 ]; then
+  SCALE="1.25"
+else
+  SCALE="1"
+fi
+
+SWAY_CFG="$XDG_RUNTIME_DIR/wipebench-sway.conf"
+cat > "$SWAY_CFG" <<EOF
+# WipeBench Kiosk — Auto-Scaled Full-Screen Kiosk (detected width=${NATIVE_W}px -> scale ${SCALE})
+output * scale ${SCALE}
+default_border none
+default_floating_border none
+focus_follows_mouse no
+seat * hide_cursor 3000
+for_window [title=".*WIPEBENCH.*"] fullscreen enable
+for_window [title=".*WipeBench.*"] fullscreen enable
+for_window [app_id="WipeBenchPortal"] floating enable, border normal 2, resize set 960 640, move position center
+for_window [class="WipeBenchPortal"] floating enable, border normal 2, resize set 960 640, move position center
+bindsym Mod1+F4 kill
+
+exec google-chrome-stable --ozone-platform=wayland --kiosk --start-fullscreen --no-first-run --noerrdialogs --disable-infobars --disable-session-crashed-bubble --disable-features=TranslateUI --overscroll-history-navigation=0 --user-data-dir=/home/john/.config/wipebench-chrome http://127.0.0.1:8080
+EOF
+
+for i in $(seq 1 20); do
+  curl -sf http://127.0.0.1:8080/api/system >/dev/null 2>&1 && break
+  sleep 0.5
+done
+exec sway -c "$SWAY_CFG"

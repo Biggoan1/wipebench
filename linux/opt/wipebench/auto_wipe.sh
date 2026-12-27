@@ -26,6 +26,16 @@ esac
 # MANUAL MODE: the GRUB "Linux Manual Mode" entry passes wipebench.manual so this
 # script takes NO destructive action. Without it, manual mode still ran the full
 # auto-wipe and only a keypress inside the 10s countdown saved the disk.
+# LIVE KIOSK MODE: booted from GRUB "WipeBench - Live Kiosk Station"
+if grep -qE "wipebench\.(kiosk|v2auto|v2wipeonly)" /proc/cmdline; then
+    exec /opt/wipebench/live_kiosk.sh
+fi
+
+# KIOSK INSTALLER MODE: booted from GRUB "WipeBench - Install WipeBench Kiosk"
+if grep -q "wipebench.installkiosk" /proc/cmdline; then
+    exec /opt/wipebench/install_kiosk.sh
+fi
+
 if grep -q "wipebench.manual" /proc/cmdline; then
     echo "======================================"
     echo "WipeBench MANUAL MODE"

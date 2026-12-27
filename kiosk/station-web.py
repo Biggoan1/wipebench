@@ -1,0 +1,1949 @@
+#!/usr/bin/env python3
+"""station-web.py - Unified WipeBench Kiosk touchscreen + LAN web UI (:8080).
+
+Zero-Linux-screen appliance UI with 5 touch tabs:
+  1. Dock Wipe   - External NVMe/SATA Purge + automatic nwipe NIST 800-88 Clear fallback + USB export
+  2. Build Stick - Native Linux GPT WipeBench USB builder, Upgrade Existing Stick, Sync Drivers, Win11 WIM
+  3. Drivers     - Audit, live Dell/Surface update check, search/download, .generic rebuild
+  4. Network     - Wi-Fi scan/connect/saved SSIDs + Ethernet DHCP/Static + on-screen touch keyboard
+  5. Logs & Kiosk- Export logs & wipe certificates to USB, Git self-update, Reboot / Shut Down
+"""
+import argparse, collections, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, "/usr/local/sbin")
+import brand as br
+import dockwipe as dw
+import drivermanager as dm
+import jmnvme as jm
+import netmanager as nm
+import pcwipe as pw
+import stickbuilder as sb
+import usbexport as ue
+import version as ver
+import wimmanager as wm
+
+DOCK_LOCK = threading.Lock()
+DOCK_STATE = {"phase": "idle", "pct": 0, "step": "", "last": None, "error": ""}
+DOCK_DRIVE = {"key": None, "info": None}
+
+JOB_LOCK = threading.Lock()
+JOB_STATE = {
+    "running": False,
+    "kind": "",
+    "title": "",
+    "pct": 0,
+    "step": "",
+    "status": "idle",
+    "error": "",
+    "result": None,
+    "started_at": 0,
+    "logs": collections.deque(maxlen=400),
+}
+
+AUDIT_CACHE = {"ts": 0, "data": None}
+
+
+def _job_log(msg):
+    ts = time.strftime("%H:%M:%S")
+    JOB_STATE["logs"].append(f"[{ts}] {msg}")
+
+
+def _job_prog(pct, step):
+    JOB_STATE["pct"] = pct
+    JOB_STATE["step"] = step
+
+
+def _start_job(kind, title, fn):
+    with JOB_LOCK:
+        if JOB_STATE["running"]:
+            raise RuntimeError(f"Another job is already running: {JOB_STATE['title']}")
+        JOB_STATE.update(
+            running=True, kind=kind, title=title, pct=2, step="Starting...",
+            status="running", error="", result=None, started_at=time.time(),
+        )
+        JOB_STATE["logs"].clear()
+        _job_log(f"Started: {title}")
+
+    def worker():
+        try:
+            res = fn()
+            with JOB_LOCK:
+                JOB_STATE.update(running=False, pct=100, status="done", result=res)
+                if not JOB_STATE["step"]:
+                    JOB_STATE["step"] = "Complete"
+                _job_log("Job finished successfully.")
+                AUDIT_CACHE["ts"] = 0
+        except Exception as e:
+            with JOB_LOCK:
+                JOB_STATE.update(running=False, status="error", error=str(e), step="Failed")
+                _job_log(f"ERROR: {e}")
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def read_dock_drive():
+    dev, bridge = dw.find_dock()
+    if not dev:
+        DOCK_DRIVE.update(key=None, info=None)
+        return None
+    ident, used, poh, size = dw.describe(dev, bridge)
+    if DOCK_DRIVE["key"] != ident["serial"]:
+        s = jm.sample(dev, 64)
+        can_nvme = bool(ident.get("nvme_passthrough") and (ident["sanicap"] & 3 or ident["oacs"] & 2))
+        can_sata_purge = bool(ident.get("sata_sanitize_block") or ident.get("sata_sanitize_crypto"))
+        can_kd = dw.has_killdisk()
+        if can_nvme:
+            erase_plan = "NVMe Firmware Purge (auto-fallback to NIST Overwrite)"
+        elif can_sata_purge:
+            methods = []
+            if ident.get("sata_sanitize_block"):
+                methods.append("ATA Sanitize Block")
+            if ident.get("sata_sanitize_crypto"):
+                methods.append("ATA Sanitize Crypto")
+            erase_plan = f"SATA Firmware Purge ({' -> '.join(methods)}; auto-fallback to NIST Overwrite)"
+        elif can_kd:
+            erase_plan = "NIST 800-88 Clear Overwrite (zero + full read-back verify)"
+        else:
+            erase_plan = "No erase method available"
+        DOCK_DRIVE.update(key=ident["serial"], info={
+            "dev": dev, "bridge": bridge, "model": ident["model"], "serial": ident["serial"],
+            "firmware": ident["firmware"], "size_gb": round(size / 1e9, 1),
+            "percent_used": used, "power_on_hours": poh,
+            "nonzero": s["nonzero"], "samples": s["samples_1mb"],
+            "nvme_passthrough": bool(ident.get("nvme_passthrough")),
+            "can_nvme": can_nvme,
+            "can_sata_purge": can_sata_purge,
+            "can_purge": can_nvme or can_sata_purge,
+            "can_killdisk": can_kd,
+            "can_erase": can_nvme or can_sata_purge or can_kd,
+            "erase_plan": erase_plan,
+            "usb_speed_mbps": dw.usb_speed_mbps(dev),
+        })
+    info = dict(DOCK_DRIVE["info"])
+    info["usb_speed_mbps"] = dw.usb_speed_mbps(dev)
+    DOCK_DRIVE["info"]["usb_speed_mbps"] = info["usb_speed_mbps"]
+    hist = dw.drive_history_summary(info["serial"])
+    info["wiped_before"] = hist["wiped_ok"]
+    info["fail_streak"] = hist["fail_streak"]
+    info["total_failures"] = hist["total_failures"]
+    info["destroy_threshold"] = hist["destroy_threshold"]
+    info["destroy_recommended"] = hist["destroy_recommended"]
+    info["destroy_logged"] = hist["destroy_logged"]
+    info["last_wipe"] = hist["last_wipe"]
+    info["last_result"] = hist["last_result"]
+    return info
+
+
+def dock_status(force=False):
+    if force and DOCK_STATE["phase"] != "wiping":
+        DOCK_DRIVE.update(key=None, info=None)
+        if DOCK_STATE["phase"] in ("done", "error"):
+            DOCK_STATE.update(phase="idle", pct=0, step="", error="")
+    out = dict(DOCK_STATE)
+    out["log_count"] = len(dw.read_log())
+    out["killdisk_ready"] = dw.has_killdisk()
+    if DOCK_STATE["phase"] == "wiping":
+        out["drive"] = DOCK_DRIVE["info"]
+        return out
+    if not DOCK_LOCK.acquire(timeout=3):
+        out["drive"] = DOCK_DRIVE["info"]
+        return out
+    try:
+        out["drive"] = read_dock_drive()
+    except Exception as e:
+        DOCK_DRIVE.update(key=None, info=None)
+        out["drive"] = None
+        out["busy"] = str(e)[:120]
+    finally:
+        DOCK_LOCK.release()
+    if DOCK_STATE["phase"] in ("done", "error") and DOCK_STATE["last"] and (
+            not out["drive"] or out["drive"]["serial"] != STATE_SERIAL()):
+        DOCK_STATE.update(phase="idle", pct=0, step="", error="")
+        out.update(phase="idle")
+    return out
+
+
+def STATE_SERIAL():
+    return (DOCK_STATE.get("last") or {}).get("drive_serial")
+
+
+def start_dock_wipe(expect_serial, note="", force_killdisk=False):
+    if not DOCK_LOCK.acquire(blocking=False):
+        raise RuntimeError("Dock is busy")
+    if DOCK_STATE["phase"] == "wiping":
+        DOCK_LOCK.release()
+        raise RuntimeError("Wipe already in progress")
+    DOCK_STATE.update(
+        phase="wiping", pct=5,
+        step="Starting NIST 800-88 Overwrite…" if force_killdisk else "Preparing NIST 800-88 wipe…",
+        error="", last=None,
+    )
+
+    def worker():
+        try:
+            def on_prog(name, st, pct):
+                DOCK_STATE.update(step=f"{name}: {st}", pct=int(pct) if pct is not None else 50)
+            row = dw.cmd_wipe(
+                yes=True, note=note, expect_serial=expect_serial,
+                progress=on_prog, force_killdisk=force_killdisk,
+            )
+            DOCK_DRIVE.update(key=None, info=None)
+            ok = row["result"].startswith("success")
+            cancelled = row["result"].startswith("CANCELLED")
+            DOCK_STATE.update(
+                phase="done" if ok else ("idle" if cancelled else "error"),
+                pct=100 if ok else 0,
+                step="" if cancelled else f"{row['technique']} — {row['result']} ({row['standard']})",
+                error="" if (ok or cancelled) else row["result"],
+                last=row,
+            )
+        except Exception as e:
+            DOCK_STATE.update(phase="error", pct=0, step="Error", error=str(e))
+        finally:
+            DOCK_LOCK.release()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _ver_tuple(v_str, b_str=""):
+    """Parse semantic version + build into comparable integer tuples."""
+    v = tuple(int(x) for x in re.findall(r"\d+", v_str or "")) or (0,)
+    b = tuple(int(x) for x in re.findall(r"\d+", b_str or "")) or (0,)
+    return (v, b)
+
+
+def _read_version_py(path):
+    """Safely parse VERSION, BUILD, VERSION_STR from a version.py file without executing it."""
+    if not os.path.isfile(path):
+        return "", "", ""
+    txt = open(path, "r", encoding="utf-8").read()
+    mv = re.search(r'^VERSION\s*=\s*["\']([^"\']+)["\']', txt, re.M)
+    mb = re.search(r'^BUILD\s*=\s*["\']([^"\']+)["\']', txt, re.M)
+    v = mv.group(1) if mv else ""
+    b = mb.group(1) if mb else ""
+    s = f"v{v} (build {b})" if (v and b) else (f"v{v}" if v else "")
+    return v, b, s
+
+
+def git_self_update(force=False):
+    """Check Git for a newer kiosk/ version, block downgrades/no-ops, syntax-check, install, and patch stick images."""
+    b = br.load_brand()
+    url = b.get("git_repo_url") or "https://github.com/Biggoan1/wipebench.git"
+    branch = b.get("git_branch") or "main"
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+    tmp = tempfile.mkdtemp(prefix="wb-git-upd-")
+    try:
+        r = subprocess.run(
+            ["git", "clone", "--depth", "1", "-b", branch, url, tmp],
+            capture_output=True, text=True, timeout=120,
+        )
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or "git clone failed").strip()[:200])
+        kiosk_src = os.path.join(tmp, "kiosk")
+        if not os.path.isfile(os.path.join(kiosk_src, "station-web.py")):
+            raise RuntimeError(f"Branch '{branch}' does not contain kiosk/station-web.py yet.")
+        commit = subprocess.check_output(["git", "-C", tmp, "rev-parse", "--short", "HEAD"], text=True).strip()
+
+        # Compare remote version/build against installed Kiosk BEFORE touching any files
+        rem_v, rem_b, rem_str = _read_version_py(os.path.join(kiosk_src, "version.py"))
+        cur_t = _ver_tuple(ver.VERSION, ver.BUILD)
+        rem_t = _ver_tuple(rem_v, rem_b)
+        if (not force) and rem_v:
+            if rem_t == cur_t:
+                return {
+                    "ok": True,
+                    "status": "up_to_date",
+                    "restarting": False,
+                    "repo": url,
+                    "branch": branch,
+                    "commit": commit,
+                    "current_version": ver.VERSION_STR,
+                    "new_version": rem_str or ver.VERSION_STR,
+                    "message": f"Already up to date — Kiosk is on {ver.VERSION_STR} ({commit}).",
+                }
+            if rem_t < cur_t:
+                return {
+                    "ok": True,
+                    "status": "downgrade_blocked",
+                    "restarting": False,
+                    "repo": url,
+                    "branch": branch,
+                    "commit": commit,
+                    "current_version": ver.VERSION_STR,
+                    "new_version": rem_str,
+                    "message": f"Refusing downgrade — Git has {rem_str} ({commit}), Kiosk is already newer at {ver.VERSION_STR}.",
+                }
+
+        py_files = [os.path.join(kiosk_src, f) for f in os.listdir(kiosk_src) if f.endswith(".py")]
+        sh_files = [os.path.join(kiosk_src, f) for f in os.listdir(kiosk_src) if f.endswith(".sh") or f == "wipebench-kiosk"]
+        if py_files:
+            c = subprocess.run(["python3", "-m", "py_compile"] + py_files, capture_output=True, text=True)
+            if c.returncode != 0:
+                raise RuntimeError(f"Python syntax check failed: {(c.stderr or c.stdout).strip()[:160]}")
+        for sf in sh_files:
+            c = subprocess.run(["bash", "-n", sf], capture_output=True, text=True)
+            if c.returncode != 0:
+                raise RuntimeError(f"Shell syntax check failed ({os.path.basename(sf)}): {(c.stderr or c.stdout).strip()[:160]}")
+
+        # Copy verified files into app_dir (never touching /etc/wipebench-kiosk/ branding)
+        updated = 0
+        for f in os.listdir(kiosk_src):
+            sp = os.path.join(kiosk_src, f)
+            if os.path.isfile(sp) and (f.endswith((".py", ".sh")) or f == "wipebench-kiosk"):
+                dp = os.path.join(app_dir, f)
+                shutil.copy2(sp, dp)
+                if f.endswith(".sh") or f == "wipebench-kiosk":
+                    os.chmod(dp, 0o755)
+                updated += 1
+        wk = os.path.join(app_dir, "wipebench-kiosk")
+        if os.path.isfile(wk) and os.path.isdir("/usr/local/bin"):
+            shutil.copy2(wk, "/usr/local/bin/wipebench-kiosk")
+            os.chmod("/usr/local/bin/wipebench-kiosk", 0o755)
+
+        # Auto-patch local linux-part.img / .outside if present so Upgrade Stick gets the new version immediately
+        images_patched = False
+        patch_sh = os.path.join(app_dir, "patch-live-kiosk.sh")
+        has_imgs = any(
+            os.path.isfile(os.path.join(sb.IMAGE_ROOT, fn))
+            for fn in ("linux-part.img", "linux-part.img.outside")
+        )
+        if has_imgs and os.path.isfile(patch_sh):
+            pr = subprocess.run([patch_sh, "--skip-apt"], capture_output=True, text=True, timeout=240)
+            images_patched = (pr.returncode == 0)
+
+        new_ver = rem_str or ver.VERSION_STR
+        return {
+            "ok": True,
+            "status": "updated",
+            "restarting": True,
+            "repo": url,
+            "branch": branch,
+            "commit": commit,
+            "updated_files": updated,
+            "previous_version": ver.VERSION_STR,
+            "new_version": new_ver,
+            "images_patched": images_patched,
+            "message": f"Updated {ver.VERSION_STR} → {new_ver} ({commit})",
+        }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def sys_info():
+    du = shutil.disk_usage("/")
+    net = nm.get_status()
+    vendor, model, serial = dw.host_info()
+    cert_count = 0
+    if os.path.isdir(dw.CERT_DIR):
+        cert_count = sum(1 for f in os.listdir(dw.CERT_DIR) if os.path.isfile(os.path.join(dw.CERT_DIR, f)))
+    return {
+        "hostname": socket.gethostname(),
+        "version": ver.VERSION,
+        "build": ver.BUILD,
+        "version_str": ver.VERSION_STR,
+        "brand": br.load_brand(),
+        "host_vendor": vendor,
+        "host_model": model,
+        "host_serial": serial,
+        "disk_total_gb": round(du.total / (1024 ** 3), 1),
+        "disk_used_gb": round(du.used / (1024 ** 3), 1),
+        "disk_free_gb": round(du.free / (1024 ** 3), 1),
+        "killdisk_ready": dw.has_killdisk(),
+        "cert_count": cert_count,
+        "net": net,
+        "variants": sb.list_variants(),
+    }
+
+
+HTML = r"""<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>__PAGE_TITLE__</title>
+<script>(function(){try{var t=localStorage.getItem('wb_theme');document.documentElement.setAttribute('data-theme',t==='dark'?'dark':'light');}catch(e){}})();</script>
+<style>
+:root {
+  /* High-contrast enterprise dark-UI palette (blue + green accents) */
+  --bg: #181c20;
+  --panel: #20252b;
+  --panel2: #282f37;
+  --border: #37414c;
+  --text: #eef2f6;
+  --muted: #9aa7b4;
+  --teal: #2f9fe6;
+  --teal-dim: #0072bc;
+  --amber: #8dc63f;
+  --amber-dim: #188431;
+  --red: #d9383a;
+  --green: #8dc63f;
+  --hdr-bg: linear-gradient(180deg, #1b2229, #20252b);
+  --nav-bg: #1a1f25;
+  --th-bg: #1a2026;
+  --input-bg: #14181c;
+  --prog-bg: #061014;
+  --sel-bg: #14323b;
+  --osk-bg: #061115;
+  --osk-wide-bg: #102a33;
+  --ok-bg: #132b16; --ok-bd: #2f7d24; --ok-fg: #b7eb75;
+  --warn-bg: #362508; --warn-bd: #92600e; --warn-fg: #fde68a;
+  --err-bg: #3b1010; --err-bd: #991b1b; --err-fg: #fca5a5;
+  --info-bg: #0d273b; --info-bd: #0072bc; --info-fg: #7cc7f7;
+}
+:root[data-theme="light"] {
+  --bg: #eef3f7;
+  --panel: #ffffff;
+  --panel2: #f1f5f9;
+  --border: #cbd5e1;
+  --text: #0f172a;
+  --muted: #475569;
+  --teal: #0072bc;
+  --teal-dim: #005a96;
+  --amber: #188431;
+  --amber-dim: #146c28;
+  --red: #dc2626;
+  --green: #188431;
+  --hdr-bg: linear-gradient(180deg, #0072bc, #005d9b);
+  --nav-bg: #e2eaf2;
+  --th-bg: #e8eff6;
+  --input-bg: #ffffff;
+  --prog-bg: #dbe4ee;
+  --sel-bg: #dbeeff;
+  --osk-bg: #e2e8f0;
+  --osk-wide-bg: #dbeeff;
+  --ok-bg: #ecfdf3; --ok-bd: #16a34a; --ok-fg: #14532d;
+  --warn-bg: #fffbeb; --warn-bd: #d97706; --warn-fg: #78350f;
+  --err-bg: #fef2f2; --err-bd: #dc2626; --err-fg: #7f1d1d;
+  --info-bg: #e8f4fd; --info-bd: #0072bc; --info-fg: #004e82;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+input, pre { user-select: text; }
+body {
+  margin: 0; padding: 0; background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 16px; line-height: 1.4;
+}
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: var(--bg); }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+header {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 18px; background: var(--hdr-bg);
+  border-bottom: 2px solid #8dc63f;
+}
+.hdr-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.hdr-actions { display: flex; gap: 8px; align-items: center; }
+.hdr-actions .pill { cursor: pointer; color: var(--text); }
+.brand { display: flex; align-items: center; gap: 14px; font-weight: 800; font-size: 18px; letter-spacing: .4px; }
+.brand img.brand-logo { height: 34px; width: auto; display: block; }
+.brand .sep { width: 2px; height: 26px; background: rgba(255,255,255,.3); }
+.brand .title { color: #ffffff; font-weight: 800; letter-spacing: .6px; }
+:root[data-theme="light"] header .badge { background: rgba(255,255,255,.18); border-color: rgba(255,255,255,.45); color: #ffffff; }
+.pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.pill {
+  padding: 5px 11px; border-radius: 999px; font-size: 13px; font-weight: 600;
+  background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+}
+.pill.ok { color: var(--teal); border-color: var(--teal-dim); }
+.pill.warn { color: var(--amber); border-color: var(--amber-dim); }
+.pill.err { color: var(--err-fg); border-color: var(--err-bd); background: var(--err-bg); }
+:root[data-theme="light"] header .pill { background: rgba(255,255,255,.16); border-color: rgba(255,255,255,.35); color: #ffffff; }
+:root[data-theme="light"] header .pill.ok { background: rgba(255,255,255,.22); border-color: #8dc63f; color: #ffffff; }
+:root[data-theme="light"] header .pill.warn { background: #fef3c7; border-color: #f59e0b; color: #78350f; }
+:root[data-theme="light"] header .pill.err { background: #fee2e2; border-color: #ef4444; color: #991b1b; }
+nav {
+  display: flex; gap: 8px;
+  padding: 10px 18px; background: var(--nav-bg); border-bottom: 1px solid var(--border);
+}
+nav button {
+  flex: 1;
+  padding: 13px 8px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--panel); color: var(--muted); font-size: 15px; font-weight: 700;
+  cursor: pointer; transition: .15s;
+}
+nav button.active {
+  background: linear-gradient(135deg, #005a96, #0072bc);
+  color: #ffffff; border-color: #8dc63f; box-shadow: 0 0 12px rgba(0,114,188,.35);
+}
+main { padding: 12px 16px 24px; width: 100%; margin: 0 auto; }
+.tab { display: none; }
+.tab.active { display: block; }
+.card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  padding: 15px; margin-bottom: 14px;
+}
+.card h2 { margin: 0 0 10px; font-size: 18px; color: var(--teal); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+.kv { display: grid; grid-template-columns: 145px 1fr; gap: 6px 12px; font-size: 15px; }
+.kv .k { color: var(--muted); }
+.kv .v { font-weight: 600; word-break: break-all; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 12px 18px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--panel2); color: var(--text); font-size: 15px; font-weight: 700;
+  cursor: pointer; min-height: 46px; text-decoration: none;
+}
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn.primary { background: var(--teal-dim); border-color: var(--teal); color: #fff; }
+.btn.amber { background: var(--amber-dim); border-color: var(--amber); color: #fff; }
+.btn.danger { background: #b91c1c; border-color: var(--red); color: #fff; }
+.btn.sm { padding: 7px 13px; font-size: 14px; min-height: 36px; }
+.btn.big { width: 100%; padding: 17px; font-size: 19px; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.prog { width: 100%; height: 22px; background: var(--prog-bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); margin: 10px 0; }
+.prog > div { height: 100%; background: linear-gradient(90deg, var(--teal), var(--amber)); transition: width .3s; }
+.badge {
+  display: inline-block; padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 700;
+  background: var(--panel2); color: var(--muted); border: 1px solid var(--border);
+}
+.badge.green { color: var(--ok-fg); border-color: var(--ok-bd); background: var(--ok-bg); }
+.badge.amber { color: var(--warn-fg); border-color: var(--warn-bd); background: var(--warn-bg); }
+.badge.red { color: var(--err-fg); border-color: var(--err-bd); background: var(--err-bg); }
+.badge.teal { color: var(--info-fg); border-color: var(--info-bd); background: var(--info-bg); }
+.alert { border-radius: 10px; border: 1px solid var(--border); margin-bottom: 10px; padding: 10px 14px; }
+.alert.ok { background: var(--ok-bg); border-color: var(--ok-bd); color: var(--ok-fg); }
+.alert.warn { background: var(--warn-bg); border-color: var(--warn-bd); color: var(--warn-fg); }
+.alert.err { background: var(--err-bg); border-color: var(--err-bd); color: var(--err-fg); }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+th { color: var(--muted); font-weight: 700; background: var(--th-bg); position: sticky; top: 0; }
+.scroll { max-height: 310px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+pre.log {
+  background: #111519; color: #b7eb75; padding: 12px; border-radius: 8px;
+  border: 1px solid var(--border); height: 240px; min-height: 240px; max-height: 240px; overflow: auto;
+  font-size: 13px; margin: 8px 0 0; white-space: pre-wrap; word-break: break-word;
+}
+input[type=text], input[type=password], select {
+  background: var(--input-bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 11px 13px; font-size: 15px; min-height: 46px;
+}
+label.chk { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; cursor: pointer; padding: 6px 10px; background: var(--panel2); border-radius: 8px; border: 1px solid var(--border); }
+input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
+.disk-item, .wifi-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 12px; border-radius: 10px; border: 2px solid var(--border); background: var(--panel2);
+  margin-bottom: 8px; cursor: pointer;
+}
+.disk-item.selected, .wifi-item.selected { border-color: var(--amber); background: var(--sel-bg); }
+.disk-item.locked { opacity: .6; cursor: not-allowed; }
+.empty { text-align: center; padding: 30px 16px; color: var(--muted); font-size: 17px; }
+/* Built-in On-Screen Touch Keyboard */
+#osk {
+  display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 9999;
+  background: var(--osk-bg); border-top: 2px solid var(--amber); padding: 10px 12px 14px;
+  box-shadow: 0 -8px 28px rgba(0,0,0,.45);
+}
+#osk.show { display: block; }
+.osk-row { display: flex; gap: 6px; justify-content: center; margin-bottom: 6px; }
+.osk-key {
+  flex: 1; max-width: 78px; min-height: 48px; border-radius: 8px;
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  font-size: 17px; font-weight: 700; cursor: pointer;
+}
+.osk-key:active { background: var(--amber-dim); color: #fff; }
+.osk-key.wide { flex: 2; max-width: 150px; background: var(--osk-wide-bg); color: var(--teal); }
+.osk-key.space { flex: 5; max-width: 360px; }
+</style>
+</head>
+<body oncontextmenu="return false">
+<header>
+  <div class="hdr-top">
+    <div class="brand">
+      __BRAND_LOGO_HTML__
+      <span class="title">__APP_TITLE__</span>
+      <span class="badge teal" id="p-model">KIOSK</span>
+      <span class="badge" id="p-ver" style="font-weight:600">__VERSION_STR__</span>
+    </div>
+    <div class="hdr-actions">
+      <button type="button" class="pill" id="btn-osk-toggle" onclick="toggleOsk()">&#9000; Keyboard</button>
+      <button type="button" class="pill" id="btn-theme-toggle" onclick="toggleTheme()">&#9790; Dark</button>
+    </div>
+  </div>
+  <div class="pills">
+    <span class="pill" id="p-dock">Dock: checking…</span>
+    <span class="pill" id="p-kd">Fallback: …</span>
+    <span class="pill" id="p-disk">Disk: …</span>
+    <span class="pill" id="p-ip">Net: …</span>
+  </div>
+</header>
+
+<nav>
+  <button id="nav-pc" style="display:none" onclick="showTab('pc',this)">This PC (2.0)</button>
+  <button id="nav-dock" class="active" onclick="showTab('dock',this)">1. Dock Wipe</button>
+  <button id="nav-build" onclick="showTab('build',this)">2. Build Stick</button>
+  <button id="nav-drivers" onclick="showTab('drivers',this)">3. Drivers</button>
+  <button id="nav-network" onclick="showTab('network',this)">4. Network / Wi-Fi</button>
+  <button id="nav-history" onclick="showTab('history',this)">5. Logs &amp; Kiosk</button>
+</nav>
+
+<main>
+  <!-- TAB 0: THIS PC (WIPEBENCH 2.0 — ONLY VISIBLE WHEN BOOTED FROM WIPEBENCH USB) -->
+  <section id="tab-pc" class="tab">
+    <div class="card">
+      <h2>
+        <span>WipeBench 2.0 — This PC (Single-Boot Pure Linux, Zero WinPE)</span>
+        <button class="btn sm" onclick="loadPcInfo()">Refresh Hardware</button>
+      </h2>
+      <div id="pc-countdown"></div>
+      <div id="pc-body" class="empty">Inspecting hardware &amp; internal drives…</div>
+    </div>
+    <div class="card">
+      <h2><span>WipeBench 2.0 Progress</span><span class="badge" id="j-status-p">idle</span></h2>
+      <div id="j-title-p" style="font-weight:700">Ready.</div>
+      <div class="prog"><div id="j-bar-p" style="width:0%"></div></div>
+      <div id="j-step-p" style="color:var(--muted);font-size:14px"></div>
+      <pre class="log" id="j-log-p"></pre>
+    </div>
+  </section>
+
+  <!-- TAB 1: DOCK WIPE -->
+  <section id="tab-dock" class="tab active">
+    <div class="card">
+      <h2>
+        <span>External Drive Dock (xiaobi Bi-MS02 — NVMe + SATA)</span>
+        <div class="row">
+          <button class="btn sm primary" onclick="showTab('history', document.getElementById('nav-history'))">Export Logs to USB</button>
+          <button class="btn sm" onclick="pollDock(true)">Refresh</button>
+        </div>
+      </h2>
+      <div id="dock-body" class="empty">Checking JMicron dock…</div>
+    </div>
+  </section>
+
+  <!-- TAB 2: BUILD STICK -->
+  <section id="tab-build" class="tab">
+    <div class="grid2">
+      <div class="card">
+        <h2><span>Target USB Disk</span><button class="btn sm" onclick="loadDisks()">Refresh Disks</button></h2>
+        <div id="disk-list">Loading disks…</div>
+      </div>
+      <div class="card">
+        <h2>Build / Sync Options</h2>
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div>
+            <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Linux Image Variant</div>
+            <select id="b-variant" style="width:100%">
+              <option value="standard">Standard (Full WipeBench Linux)</option>
+              <option value="outside">Outside (nwipe + ATA SE — external / portable)</option>
+            </select>
+          </div>
+          <div>
+            <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Drivers Included</div>
+            <select id="b-drivers" style="width:100%">
+              <option value="full">Full Driver Repo (all installed models)</option>
+              <option value="generic">Generic Fallback Only (~8 GB light stick)</option>
+              <option value="skip">Skip Drivers (boot + install.wim only)</option>
+            </select>
+          </div>
+          <div class="row">
+            <label class="chk"><input type="checkbox" id="b-custom"> Include Custom Payload</label>
+            <label class="chk"><input type="checkbox" id="b-skippay"> Skip Payload (WinPE + Linux only)</label>
+            <label class="chk"><input type="checkbox" id="b-upgwim"> Update install.wim on Upgrade</label>
+          </div>
+          <div class="row" style="margin-top:6px">
+            <button class="btn primary" id="btn-upgrade" onclick="confirmUpgrade()" style="flex:1">UPGRADE STICK</button>
+            <button class="btn amber" id="btn-sync" onclick="confirmSync()" style="flex:1">SYNC DRIVERS ONLY</button>
+            <button class="btn danger" id="btn-build" onclick="confirmBuild()" style="flex:1">BUILD NEW STICK</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>
+        <span>Windows 11 Image (install.wim)</span>
+        <div class="row">
+          <button class="btn sm" onclick="checkMsWim()">Check Microsoft</button>
+          <button class="btn sm primary" id="btn-dl-wim" onclick="downloadMsWim()">Download Latest from Microsoft</button>
+        </div>
+      </h2>
+      <div id="wim-info" style="font-size:14px;color:var(--muted)">Loading install.wim info…</div>
+      <div id="wim-ms" style="margin-top:6px;font-size:14px"></div>
+    </div>
+    <div class="card" id="card-build-log">
+      <h2><span>Job Progress</span><span class="badge" id="j-status-b">idle</span></h2>
+      <div id="j-title-b" style="font-weight:700">No active job.</div>
+      <div class="prog"><div id="j-bar-b" style="width:0%"></div></div>
+      <div id="j-step-b" style="color:var(--muted);font-size:14px"></div>
+      <pre class="log" id="j-log-b"></pre>
+    </div>
+  </section>
+
+  <!-- TAB 3: DRIVERS -->
+  <section id="tab-drivers" class="tab">
+    <div class="card">
+      <h2>
+        <span>Master Driver Repository (<span id="d-summary">loading…</span>)</span>
+        <div class="row">
+          <button class="btn sm primary" onclick="checkDriverUpdates()">Check Updates</button>
+          <button class="btn sm amber" onclick="rebuildGeneric()">Rebuild .generic</button>
+          <button class="btn sm" onclick="rebuildSku()">Rebuild SKU Index</button>
+          <button class="btn sm" onclick="loadDrivers(true)">Refresh</button>
+        </div>
+      </h2>
+      <div id="d-updates"></div>
+      <div class="row" style="margin:10px 0">
+        <input type="text" id="d-search-q" data-osk="1" placeholder="Search Dell / Surface / Panasonic catalog (e.g. Latitude 5450, CF33-4, 0CDC)…" style="flex:1;min-width:240px" onkeydown="if(event.key==='Enter')searchCatalog()">
+        <button class="btn primary" onclick="searchCatalog()">Search Catalog</button>
+      </div>
+      <div id="d-search-results"></div>
+    </div>
+    <div class="card">
+      <h2><span>Installed Packs</span><input type="text" id="d-filter" data-osk="1" placeholder="Filter installed…" oninput="renderInstalled()" style="min-height:36px;padding:6px 10px;width:220px"></h2>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Model</th><th>Vendor</th><th>Version</th><th>Released</th><th>SKUs</th><th>Size</th></tr></thead>
+          <tbody id="d-installed"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card" id="card-driver-log">
+      <h2><span>Driver Job Log</span><span class="badge" id="j-status-d">idle</span></h2>
+      <div id="j-title-d" style="font-weight:700">No active job.</div>
+      <div class="prog"><div id="j-bar-d" style="width:0%"></div></div>
+      <pre class="log" id="j-log-d"></pre>
+    </div>
+  </section>
+
+  <!-- TAB 4: NETWORK / WI-FI -->
+  <section id="tab-network" class="tab">
+    <div class="grid2">
+      <div class="card">
+        <h2>
+          <span>Current Connections</span>
+          <div class="row">
+            <button class="btn sm primary" onclick="checkPortal(true)">Check Internet / Portal</button>
+            <button class="btn sm" onclick="loadNet()">Refresh</button>
+          </div>
+        </h2>
+        <div id="portal-box" style="margin-bottom:10px"></div>
+        <div id="net-status">Loading…</div>
+        <h2 style="margin-top:16px"><span>Saved Wi-Fi Networks</span></h2>
+        <div id="net-saved"></div>
+      </div>
+      <div class="card">
+        <h2><span>Connect to Wi-Fi</span><button class="btn sm primary" onclick="scanWifi()">Scan Wi-Fi</button></h2>
+        <div id="wifi-scan-list" style="margin-bottom:12px">Tap <b>Scan Wi-Fi</b> to list nearby networks, or type an SSID below.</div>
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <input type="text" id="w-ssid" data-osk="1" placeholder="Wi-Fi Network Name (SSID)">
+          <div class="row">
+            <input type="password" id="w-pass" data-osk="1" placeholder="Wi-Fi Password (leave blank if Open)" style="flex:1">
+            <button class="btn sm" onclick="const e=document.getElementById('w-pass');e.type=e.type==='password'?'text':'password'">Show</button>
+          </div>
+          <div class="row">
+            <button class="btn primary" style="flex:1" id="btn-wconn" onclick="connectWifi()">Connect &amp; Save Wi-Fi</button>
+            <button class="btn" onclick="openOsk(document.getElementById('w-pass'))">Touch Keyboard</button>
+          </div>
+          <div id="w-msg" style="font-size:14px;color:var(--amber)"></div>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Ethernet Settings (All Wired Ports)</h2>
+      <div class="row">
+        <select id="e-mode" onchange="toggleEthFields()">
+          <option value="dhcp">Automatic (DHCP — Recommended)</option>
+          <option value="static">Static IPv4</option>
+        </select>
+        <input type="text" id="e-ip" data-osk="1" placeholder="IP/CIDR e.g. 192.168.1.50/24" style="display:none;width:230px">
+        <input type="text" id="e-gw" data-osk="1" placeholder="Gateway e.g. 192.168.1.1" style="display:none;width:200px">
+        <input type="text" id="e-dns" data-osk="1" placeholder="DNS e.g. 192.168.1.1" style="display:none;width:190px">
+        <button class="btn primary" onclick="saveEth()">Apply Ethernet</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: LOGS & KIOSK -->
+  <section id="tab-history" class="tab">
+    <div class="grid2">
+      <div class="card">
+        <h2><span>Export Logs &amp; Certificates to USB</span><button class="btn sm" onclick="loadUsbExport()">Refresh USB</button></h2>
+        <div style="color:var(--muted);font-size:14px;margin-bottom:10px">
+          Plug in any FAT32 / exFAT / NTFS USB flash drive. Copies <b>wipe-log.csv</b>, all <b>wipe certificates</b>, and a summary, then safely unmounts the drive.
+        </div>
+        <div id="usb-export-list">Checking for USB drives…</div>
+        <div id="usb-export-msg" style="margin-top:8px"></div>
+      </div>
+      <div class="card">
+        <h2><span>Kiosk Health, Updates &amp; Power</span></h2>
+        <div class="kv" id="sys-kv"></div>
+        <div id="git-upd-msg" style="margin-top:8px;font-size:14px"></div>
+        <div class="row" style="margin-top:12px">
+          <button class="btn primary" id="btn-git-upd" style="flex:1" onclick="gitUpdateKiosk()">Update Kiosk from Git</button>
+          <button class="btn amber" style="flex:1" onclick="powerAction('reboot')">Reboot Kiosk</button>
+          <button class="btn danger" style="flex:1" onclick="powerAction('poweroff')">Shut Down Kiosk</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2><span>Full Wipe History</span></h2>
+      <div class="scroll" style="max-height:360px">
+        <table>
+          <thead><tr><th>When (UTC)</th><th>Host</th><th>Model</th><th>Serial</th><th>GB</th><th>Technique</th><th>Dur</th><th>Before→After</th><th>Result</th></tr></thead>
+          <tbody id="full-log"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- On-Screen Touch Keyboard for tablet mode -->
+<div id="osk">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+    <span style="color:var(--amber);font-weight:700;font-size:14px" id="osk-label">Touch Keyboard</span>
+    <button class="btn sm danger" onclick="closeOsk()">Hide Keyboard</button>
+  </div>
+  <div id="osk-keys"></div>
+</div>
+
+<script>
+let selectedDisk = null;
+let disksCache = [];
+let installedPacks = [];
+let wipeArmedSerial = null;
+let wipeArmedMode = 'auto';
+let oskTarget = null;
+let oskShift = false;
+
+function esc(s){ return String(s??'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+async function api(url, opts){
+  const r = await fetch(url, opts);
+  const j = await r.json();
+  if(!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function showTab(id, btn){
+  closeOsk();
+  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
+  document.querySelectorAll('nav button').forEach(b=>b.classList.remove('active'));
+  document.getElementById('tab-'+id).classList.add('active');
+  if(btn) btn.classList.add('active');
+  if(id==='pc') loadPcInfo();
+  if(id==='build') { loadDisks(); loadWimInfo(); }
+  if(id==='drivers') loadDrivers(false);
+  if(id==='network') loadNet();
+  if(id==='history') { loadSys(); loadLog(); loadUsbExport(); }
+}
+
+// --- ON-SCREEN TOUCH KEYBOARD ---
+const ROWS_LO = [
+  ['1','2','3','4','5','6','7','8','9','0','-','='],
+  ['q','w','e','r','t','y','u','i','o','p','[',']'],
+  ['a','s','d','f','g','h','j','k','l',';',"'",'/'],
+  ['SHIFT','z','x','c','v','b','n','m',',','.','BKSP'],
+  ['SPACE','CLEAR','DONE']
+];
+const ROWS_HI = [
+  ['!','@','#','$','%','^','&','*','(',')','_','+'],
+  ['Q','W','E','R','T','Y','U','I','O','P','{','}'],
+  ['A','S','D','F','G','H','J','K','L',':','"','?'],
+  ['SHIFT','Z','X','C','V','B','N','M','<','>','BKSP'],
+  ['SPACE','CLEAR','DONE']
+];
+function renderOsk(){
+  const rows = oskShift ? ROWS_HI : ROWS_LO;
+  document.getElementById('osk-keys').innerHTML = rows.map(r =>
+    '<div class="osk-row">' + r.map(k => {
+      const cls = k==='SPACE'?'osk-key space':(['SHIFT','BKSP','CLEAR','DONE'].includes(k)?'osk-key wide':'osk-key');
+      return `<button type="button" class="${cls}" onclick="oskPress('${k.replace(/'/g,"\\'")}')">${esc(k==='BKSP'?'⌫':k==='SPACE'?'Space':k)}</button>`;
+    }).join('') + '</div>'
+  ).join('');
+}
+function syncThemeBtn(){
+  const light = document.documentElement.getAttribute('data-theme') === 'light';
+  const b = document.getElementById('btn-theme-toggle');
+  if(b) b.innerHTML = light ? '&#9790; Dark' : '&#9728; Light';
+}
+function toggleTheme(){
+  const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  try { localStorage.setItem('wb_theme', next); } catch(e){}
+  syncThemeBtn();
+}
+syncThemeBtn();
+
+function openOsk(el){
+  oskTarget = el;
+  document.getElementById('osk-label').textContent = el ? ('Typing into: ' + (el.placeholder || el.id)) : 'Touch Keyboard — tap an input box';
+  renderOsk();
+  document.getElementById('osk').classList.add('show');
+}
+function closeOsk(){ document.getElementById('osk').classList.remove('show'); }
+function toggleOsk(){
+  const osk = document.getElementById('osk');
+  if(osk.classList.contains('show')){ closeOsk(); return; }
+  const active = document.activeElement;
+  if(active && active.dataset && active.dataset.osk === '1'){ openOsk(active); return; }
+  const firstVisible = document.querySelector('section.tab.active input[data-osk="1"]:not([style*="display:none"])');
+  if(firstVisible){ firstVisible.focus(); openOsk(firstVisible); }
+  else { openOsk(oskTarget); }
+}
+function oskPress(k){
+  if(!oskTarget) return;
+  if(k==='SHIFT'){ oskShift=!oskShift; renderOsk(); return; }
+  if(k==='DONE'){ closeOsk(); return; }
+  if(k==='CLEAR'){ oskTarget.value=''; oskTarget.dispatchEvent(new Event('input')); return; }
+  if(k==='BKSP'){ oskTarget.value=oskTarget.value.slice(0,-1); oskTarget.dispatchEvent(new Event('input')); return; }
+  oskTarget.value += (k==='SPACE' ? ' ' : k);
+  oskTarget.dispatchEvent(new Event('input'));
+}
+document.addEventListener('focusin', e => { if(e.target && e.target.dataset && e.target.dataset.osk==='1') openOsk(e.target); });
+
+// --- DOCK WIPE ---
+let lastDockState = null;
+
+async function pollDock(force=false){
+  try {
+    const s = await api(force ? '/api/dock/status?force=1' : '/api/dock/status');
+    lastDockState = s;
+    const pill = document.getElementById('p-dock');
+    const kdPill = document.getElementById('p-kd');
+    kdPill.textContent = s.killdisk_ready ? 'Fallback: NIST Clear Ready' : 'Fallback: Missing';
+    kdPill.className = 'pill ' + (s.killdisk_ready ? 'ok' : 'warn');
+    const body = document.getElementById('dock-body');
+    if(s.phase === 'wiping'){
+      pill.className = 'pill warn'; pill.textContent = 'Dock: WIPING ' + s.pct + '%';
+      const d = s.drive || {};
+      body.className = '';
+      body.innerHTML = `
+        <div style="font-size:20px;font-weight:800;color:var(--amber)">WIPING: ${esc(d.model)} (${esc(d.serial)})</div>
+        <div class="prog"><div style="width:${s.pct}%"></div></div>
+        <div class="row" style="justify-content:space-between;align-items:center;margin-top:10px">
+          <div style="color:var(--muted)">${esc(s.step)}</div>
+          <button class="btn danger sm" onclick="cancelDockWipe()">Cancel Wipe [Esc]</button>
+        </div>`;
+      return;
+    }
+    if(!s.drive){
+      wipeArmedSerial = null;
+      pill.className = 'pill'; pill.textContent = s.busy ? 'Dock: busy…' : 'Dock: Empty';
+      body.className = 'empty';
+      body.innerHTML = s.busy ? `Dock re-enumerating… (${esc(s.busy)})` : 'Insert an NVMe or SATA drive into the xiaobi Bi-MS02 dock to begin.';
+      return;
+    }
+    const d = s.drive;
+    pill.className = d.destroy_recommended ? 'pill err' : 'pill ok';
+    pill.textContent = d.destroy_recommended ? `Dock: DESTROY (${d.fail_streak}x failed)` : `Dock: ${d.model} (${d.size_gb} GB)`;
+    body.className = '';
+    const prevBadge = d.destroy_recommended
+      ? `<span class="badge red">DESTROY REQUIRED (${d.fail_streak}x failed)</span>`
+      : (d.fail_streak > 0
+          ? `<span class="badge amber">Failed ${d.fail_streak}/${d.destroy_threshold}x</span>`
+          : (d.wiped_before
+              ? `<span class="badge green">Wiped ${d.wiped_before}x (last ${esc(d.last_wipe)})</span>`
+              : `<span class="badge amber">Not in wipe log</span>`));
+    const dataBadge = d.nonzero > 0 ? `<span class="badge red">${d.nonzero}/${d.samples} samples have data</span>` : `<span class="badge green">0/${d.samples} samples non-zero (clean)</span>`;
+    const typeBadge = d.can_nvme ? `<span class="badge teal">NVMe Purge + NIST Fallback</span>` : (d.can_sata_purge ? `<span class="badge teal">SATA Sanitize Purge + NIST Fallback</span>` : `<span class="badge amber">NIST 800-88 Clear (Zero + Verify)</span>`);
+    const usbBadge = (d.usb_speed_mbps && d.usb_speed_mbps <= 480)
+      ? `<span class="badge red">USB 2.0 (${d.usb_speed_mbps}M) — use blue USB 3.0 port</span>`
+      : (d.usb_speed_mbps >= 5000 ? `<span class="badge teal">USB 3 (${Math.round(d.usb_speed_mbps/1000)} Gbps)</span>` : '');
+    let banner = '';
+    if(d.destroy_recommended){
+      banner = `<div class="alert err" style="padding:12px 14px">
+        <div style="font-size:16px;font-weight:800;margin-bottom:4px">PHYSICAL DESTRUCTION REQUIRED (NIST 800-88 Rev. 1)</div>
+        <div style="font-size:13px;line-height:1.4">
+          Failed <b>${d.fail_streak} consecutive wipe attempts</b> and cannot be verified sanitized.
+          Remove drive, tag <b>FAILED WIPE — DESTROY</b>, and route for physical media destruction.
+          ${d.destroy_logged ? '<br><b style="color:var(--ok-fg)">✓ Logged in wipe-log.csv for physical destruction — safe to remove.</b>' : ''}
+        </div>
+      </div>`;
+    } else if(s.phase === 'done'){
+      banner = `<div class="alert ok"><b>WIPED &amp; VERIFIED:</b> ${esc(s.step)}</div>`;
+    } else if(s.phase === 'error'){
+      const rem = Math.max(0, (d.destroy_threshold || 3) - (d.fail_streak || 0));
+      const warn = rem === 1 ? ' — 1 more failure will flag this drive for physical destruction.' : '';
+      banner = `<div class="alert err"><b>ERROR:</b> ${esc(s.error)}${warn}</div>`;
+    } else if(d.fail_streak === (d.destroy_threshold || 3) - 1){
+      banner = `<div class="alert warn"><b>WARNING:</b> ${d.fail_streak} consecutive wipe failures — 1 more failure will flag this drive for physical destruction.</div>`;
+    }
+
+    const armed = (wipeArmedSerial === d.serial);
+    let btnHtml = '';
+    if(armed){
+      btnHtml = `<div class="row" style="margin-top:12px">
+           <button class="btn danger big" style="flex:2" onclick="doWipe('${esc(d.serial)}', ${wipeArmedMode==='killdisk'})">CONFIRM ${wipeArmedMode==='killdisk'?'OVERWRITE':'ERASE'} ${esc(d.serial)} [Enter]</button>
+           <button class="btn big" style="flex:1" onclick="wipeArmedSerial=null;pollDock()">Cancel [Esc]</button>
+         </div>`;
+    } else if(d.destroy_recommended){
+      btnHtml = `<div class="row" style="margin-top:12px">
+           <button class="btn danger big" style="flex:2" ${d.destroy_logged?'disabled':''} onclick="flagDestroy('${esc(d.serial)}')">${d.destroy_logged ? 'LOGGED FOR PHYSICAL DESTRUCTION ✓' : 'LOG FOR PHYSICAL DESTRUCTION'}</button>
+           <button class="btn big" style="flex:1" ${d.can_erase?'':'disabled'} onclick="wipeArmedSerial='${esc(d.serial)}';wipeArmedMode='auto';pollDock()">Retry Wipe</button>
+         </div>`;
+    } else {
+      btnHtml = `<div class="row" style="margin-top:12px">
+           <button class="btn amber big" style="flex:2" ${d.can_erase?'':'disabled'} onclick="wipeArmedSerial='${esc(d.serial)}';wipeArmedMode='auto';pollDock()">WIPE DRIVE (${d.can_purge?'Firmware Purge':'NIST 800-88 Overwrite'}) [Enter]</button>
+           ${d.can_purge && d.can_killdisk ? `<button class="btn big" style="flex:1" onclick="wipeArmedSerial='${esc(d.serial)}';wipeArmedMode='killdisk';pollDock()">Force Overwrite</button>` : ''}
+         </div>`;
+    }
+
+    body.innerHTML = banner + `
+      <div class="row" style="margin-bottom:10px">${prevBadge} ${dataBadge} ${typeBadge} ${usbBadge}</div>
+      <div class="kv">
+        <div class="k">Model</div><div class="v">${esc(d.model)}</div>
+        <div class="k">Serial</div><div class="v" style="color:var(--amber);font-size:18px">${esc(d.serial)}</div>
+        <div class="k">Capacity</div><div class="v">${d.size_gb} GB (FW ${esc(d.firmware||'-')})</div>
+        <div class="k">Erase Plan</div><div class="v">${esc(d.erase_plan)}</div>
+        <div class="k">Health</div><div class="v">${d.percent_used!==''?d.percent_used+'% used':'n/a'} · ${d.power_on_hours!==''?d.power_on_hours+' hrs':'n/a'}</div>
+      </div>` + btnHtml;
+  } catch(e){}
+}
+
+async function doWipe(serial, forceKilldisk){
+  wipeArmedSerial = null;
+  try {
+    await api('/api/dock/wipe', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({serial, force_killdisk: !!forceKilldisk})});
+    pollDock();
+  } catch(e){ alert('Wipe failed: ' + e.message); }
+}
+
+async function flagDestroy(serial){
+  try {
+    await api('/api/dock/flag-destroy', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({serial})});
+    pollDock(true);
+    loadLog();
+  } catch(e){ alert('Flag failed: ' + e.message); }
+}
+
+async function cancelDockWipe(){
+  try {
+    await api('/api/dock/cancel', {method:'POST'});
+    pollDock(true);
+  } catch(e){ alert('Cancel failed: ' + e.message); }
+}
+
+document.addEventListener('keydown', e => {
+  const osk = document.getElementById('osk');
+  if(osk && osk.classList.contains('show')){
+    if(e.key === 'Escape'){ closeOsk(); return; }
+    if(!e.ctrlKey && !e.altKey && !e.metaKey && (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Enter' || e.key === 'Tab')){
+      closeOsk();
+    }
+  }
+  if(e.repeat) return;
+  const tag = (e.target && e.target.tagName || '').toUpperCase();
+  if(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if(e.key === 'Escape' && pcCountdownTimer){
+    e.preventDefault();
+    cancelPcCountdown();
+    return;
+  }
+  const dockTab = document.getElementById('tab-dock');
+  if(!dockTab || !dockTab.classList.contains('active')) return;
+  if(e.key === 'Escape'){
+    if(wipeArmedSerial){
+      e.preventDefault();
+      wipeArmedSerial = null;
+      pollDock();
+    } else if(lastDockState && lastDockState.phase === 'wiping'){
+      e.preventDefault();
+      cancelDockWipe();
+    }
+    return;
+  }
+  if(e.key === 'Enter'){
+    const d = lastDockState && lastDockState.drive;
+    if(!lastDockState || lastDockState.phase === 'wiping' || !d || !d.can_erase) return;
+    e.preventDefault();
+    if(wipeArmedSerial === d.serial){
+      doWipe(d.serial, wipeArmedMode === 'killdisk');
+    } else if(!d.destroy_recommended){
+      wipeArmedSerial = d.serial;
+      wipeArmedMode = 'auto';
+      pollDock();
+    }
+  }
+});
+
+async function loadLog(){
+  try {
+    const rows = await api('/api/dock/log');
+    const full = rows.map(r => `<tr>
+      <td>${esc(r.timestamp_utc)}</td><td>${esc(r.host_model)}</td><td>${esc(r.drive_model)}</td><td><b>${esc(r.drive_serial)}</b></td>
+      <td>${(Number(r.size_bytes||0)/1e9).toFixed(0)}</td><td>${esc(r.technique)}</td><td>${esc(r.duration_s)}s</td>
+      <td>${esc(r.nonzero_before)}→${esc(r.nonzero_after)}</td>
+      <td><span class="badge ${r.result.startsWith('success')?'green':'red'}">${esc(r.result)}</span></td></tr>`).join('');
+    document.getElementById('full-log').innerHTML = full || '<tr><td colspan="9">No wipes logged yet.</td></tr>';
+  } catch(e){}
+}
+
+// --- BUILD STICK ---
+async function loadDisks(){
+  try {
+    disksCache = await api('/api/build/disks');
+    const el = document.getElementById('disk-list');
+    el.innerHTML = disksCache.map(d => {
+      const cls = d.eligible ? (selectedDisk===d.path?'disk-item selected':'disk-item') : 'disk-item locked';
+      let badge;
+      if (!d.eligible) {
+        badge = `<span class="badge red">${esc(d.reason)}</span>`;
+      } else if (d.is_wipebench) {
+        if (d.linux_up_to_date) {
+          badge = `<span class="badge green">UP TO DATE (v${esc(d.stick_version)})</span>`;
+        } else if (d.stick_version) {
+          badge = `<span class="badge amber">UPDATE: v${esc(d.stick_version)} → v${esc(d.kiosk_version)}</span>`;
+        } else {
+          badge = '<span class="badge teal">EXISTING WIPEBENCH</span>';
+        }
+      } else {
+        badge = '<span class="badge green">ELIGIBLE USB</span>';
+      }
+      return `<div class="${cls}" onclick="${d.eligible?`selectDisk('${esc(d.path)}')`:''}">
+        <div>
+          <div style="font-weight:800;font-size:16px">${esc(d.path)} — ${esc(d.model||d.vendor||'USB Disk')} (${d.size_gb} GB)</div>
+          <div style="color:var(--muted);font-size:13px">Bus: ${esc(d.tran)} ${d.usb_id?'· USB '+esc(d.usb_id):''} ${d.labels.length?'· Labels: '+esc(d.labels.join(', ')):''}</div>
+        </div>
+        ${badge}
+      </div>`;
+    }).join('') || '<div class="empty">No disks detected.</div>';
+  } catch(e){ document.getElementById('disk-list').textContent = e.message; }
+}
+function selectDisk(p){ selectedDisk = p; loadDisks(); }
+function scrollToBuildLog(){
+  const el = document.getElementById('card-build-log');
+  if(el) el.scrollIntoView({behavior:'smooth', block:'start'});
+}
+async function confirmBuild(){
+  if(!selectedDisk) return alert('Select an eligible USB disk first.');
+  const d = disksCache.find(x=>x.path===selectedDisk);
+  const variant = document.getElementById('b-variant').value;
+  const drivers = document.getElementById('b-drivers').value;
+  const custom = document.getElementById('b-custom').checked;
+  const skippay = document.getElementById('b-skippay').checked;
+  if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers})?`)) return;
+  try {
+    await api('/api/build/start', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_custom:custom, skip_payload:skippay})});
+    pollJob();
+    scrollToBuildLog();
+  } catch(e){ alert(e.message); }
+}
+async function confirmUpgrade(){
+  if(!selectedDisk) return alert('Select an existing WipeBench USB stick first.');
+  const d = disksCache.find(x=>x.path===selectedDisk);
+  const variant = document.getElementById('b-variant').value;
+  const drivers = document.getElementById('b-drivers').value;
+  const upgWim = document.getElementById('b-upgwim').checked;
+  let chk = null;
+  try {
+    chk = await api('/api/build/check-stick', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({dev:selectedDisk, variant})});
+  } catch(e) {
+    return alert('Could not inspect stick: ' + e.message);
+  }
+  let msg;
+  if (chk && chk.up_to_date) {
+    msg = `Stick ${d.path} (${d.model}) is ALREADY on the latest version (v${chk.stick_version} · build ${chk.stick_build}, ${variant}).\n\nClick OK to still sync P1/Tools/Kiosk/Drivers (${drivers}) — the 8 GiB Linux reflash will be skipped — or Cancel to skip.`;
+  } else {
+    const cur = (chk && chk.stick_version) ? `v${chk.stick_version} (${chk.stick_build})` : 'older / unknown';
+    const lat = chk ? `v${chk.kiosk_version} (${chk.kiosk_build})` : 'latest';
+    msg = `Update available on ${d.path} (${d.model}):\n  Stick: ${cur}\n  Kiosk: ${lat}\n\nUpgrade in-place? Updates WinPE/GRUB + Linux (${variant}) + Tools + Kiosk + Drivers (${drivers}) while keeping Evidence/.`;
+  }
+  if(!confirm(msg)) return;
+  try {
+    await api('/api/build/upgrade', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_wim:upgWim, include_kiosk:true})});
+    pollJob();
+    scrollToBuildLog();
+  } catch(e){ alert(e.message); }
+}
+async function confirmSync(){
+  if(!selectedDisk) return alert('Select an existing WipeBench USB stick first.');
+  const d = disksCache.find(x=>x.path===selectedDisk);
+  const drivers = document.getElementById('b-drivers').value === 'generic' ? 'generic' : 'full';
+  if(!confirm(`Mirror master Drivers (${drivers}) onto existing WipeBench stick ${d.path} (${d.model})?`)) return;
+  try {
+    await api('/api/build/sync', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({dev:selectedDisk, drivers_mode:drivers})});
+    pollJob();
+    scrollToBuildLog();
+  } catch(e){ alert(e.message); }
+}
+
+async function loadWimInfo(){
+  const el = document.getElementById('wim-info');
+  try {
+    const w = await api('/api/wim/info');
+    if(!w.present){ el.innerHTML = '<span class="badge red">No install.wim found in master payload</span>'; return; }
+    let okBadge = '';
+    if (w.pro_index && w.pro_ws_index) {
+      okBadge = `<span class="badge green">WIM Ready (Pro=Idx ${w.pro_index}, Pro WS=Idx ${w.pro_ws_index})</span>`;
+    } else if (w.pro_index) {
+      okBadge = `<span class="badge green">WIM Ready (Pro=Idx ${w.pro_index} · WS→Pro)</span>`;
+    } else {
+      okBadge = `<span class="badge red">Missing Windows 11 Pro in install.wim</span>`;
+    }
+    el.innerHTML = `<div class="row"><b>Build ${esc(w.build)}</b> · ${w.size_gb} GB · ${w.edition_count} editions · Updated ${esc(w.modified)} ${okBadge}</div>`;
+  } catch(e){ el.textContent = e.message; }
+}
+async function checkMsWim(){
+  const el = document.getElementById('wim-ms');
+  el.innerHTML = '<span class="badge amber">Querying Microsoft Windows 11 catalog…</span>';
+  try {
+    const m = await api('/api/wim/check');
+    el.innerHTML = `<span class="badge teal">Microsoft Official (${esc(m.channel)}): Build ${esc(m.build)} · ${m.size_gb} GB · ${esc(m.filename)}</span>`;
+  } catch(e){ el.innerHTML = `<span class="badge red">${esc(e.message)}</span>`; }
+}
+async function downloadMsWim(){
+  if(!confirm('Download the latest official Windows 11 Business Editions ESD from Microsoft CDN, verify SHA-1, and rebuild master install.wim (5=Pro, 9=Pro WS)? Previous WIM will be archived.')) return;
+  try {
+    await api('/api/wim/update', {method:'POST'});
+    pollJob();
+    scrollToBuildLog();
+  } catch(e){ alert(e.message); }
+}
+
+// --- DRIVERS ---
+async function loadDrivers(force){
+  try {
+    const a = await api('/api/drivers/audit' + (force?'?force=1':''));
+    installedPacks = a.packs || [];
+    const gen = a.generic ? `· .generic ${a.generic.size_gb} GB` : '';
+    document.getElementById('d-summary').textContent = `${a.pack_count} packs · ${a.total_gb} GB · ${a.sku_count} SKUs ${gen}`;
+    renderInstalled();
+  } catch(e){ document.getElementById('d-summary').textContent = e.message; }
+}
+function renderInstalled(){
+  const q = (document.getElementById('d-filter').value||'').toLowerCase();
+  const rows = installedPacks.filter(p => !q || p.model.toLowerCase().includes(q) || p.folder.toLowerCase().includes(q) || p.skus.toLowerCase().includes(q));
+  document.getElementById('d-installed').innerHTML = rows.map(p => `<tr>
+    <td><b>${esc(p.model)}</b><div style="font-size:12px;color:var(--muted)">${esc(p.folder)}</div></td>
+    <td><span class="badge teal">${esc(p.vendor)}</span></td>
+    <td>${esc(p.version||'-')}</td><td>${esc(p.released||'-')}</td>
+    <td style="font-size:12px;max-width:180px;overflow:hidden;text-overflow:ellipsis">${esc(p.skus||'-')}</td>
+    <td>${p.size_mb} MB ${p.has_wim ? '<span class="badge green">WIM</span>' : ''}</td></tr>`).join('') || '<tr><td colspan="6">No packs found.</td></tr>';
+}
+let outdatedPacks = [];
+let searchHits = [];
+
+function dlOutdated(i){ if(outdatedPacks[i]) dlPack(outdatedPacks[i]); }
+function dlSearchHit(i){ if(searchHits[i]) dlPack(searchHits[i]); }
+
+function toggleAllOutdated(checked){
+  document.querySelectorAll('.upd-chk').forEach(c => { c.checked = checked; });
+  updateOutdatedBtn();
+}
+function updateOutdatedBtn(){
+  const n = document.querySelectorAll('.upd-chk:checked').length;
+  const b = document.getElementById('btn-upd-sel');
+  if(b){
+    b.textContent = `Update Selected (${n})`;
+    b.disabled = (n === 0);
+  }
+}
+function scrollToDriverLog(){
+  const el = document.getElementById('card-driver-log');
+  if(el) el.scrollIntoView({behavior:'smooth', block:'start'});
+}
+async function updateSelectedPacks(){
+  const idxs = Array.from(document.querySelectorAll('.upd-chk:checked')).map(c => Number(c.value));
+  const packs = idxs.map(i => outdatedPacks[i]).filter(Boolean);
+  if(!packs.length) return;
+  if(!confirm(`Download & update ${packs.length} driver pack(s)?`)) return;
+  try {
+    await api('/api/drivers/download-batch', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({packs: packs.map(p => ({
+        vendor: p.vendor, model: p.model, url: p.url,
+        version: p.latest_version || p.version || '',
+        released: p.latest_released || p.released || '',
+        skus: p.skus || '', md5: p.md5 || '', folder_name: p.folder || '', page_url: p.page_url || ''
+      }))})
+    });
+    pollJob();
+    scrollToDriverLog();
+  } catch(e){ alert(e.message); }
+}
+async function checkDriverUpdates(){
+  const el = document.getElementById('d-updates');
+  el.innerHTML = '<div style="color:var(--amber);padding:8px">Fetching live Dell &amp; Surface catalogs…</div>';
+  try {
+    const r = await api('/api/drivers/updates?force=1');
+    outdatedPacks = r.outdated || [];
+    if(!outdatedPacks.length){
+      el.innerHTML = `<div class="badge green" style="margin:6px 0">All ${r.current_count} matched packs are up to date (Dell catalog ${esc(r.dell_catalog_version)}).</div>`;
+      return;
+    }
+    el.innerHTML = `<div class="row" style="justify-content:space-between;margin:8px 0">
+        <div><b>${outdatedPacks.length} outdated pack(s)</b> (Dell catalog ${esc(r.dell_catalog_version)})</div>
+        <div class="row">
+          <button class="btn sm" onclick="toggleAllOutdated(true)">Select All</button>
+          <button class="btn sm" onclick="toggleAllOutdated(false)">Select None</button>
+          <button class="btn sm amber" id="btn-upd-sel" onclick="updateSelectedPacks()" disabled>Update Selected (0)</button>
+        </div>
+      </div>
+      <div class="scroll" style="max-height:220px"><table><thead><tr><th style="width:36px"><input type="checkbox" onchange="toggleAllOutdated(this.checked)"></th><th>Model</th><th>Installed</th><th>Latest</th><th>Action</th></tr></thead><tbody>` +
+      outdatedPacks.map((u, i) => `<tr>
+        <td><input type="checkbox" class="upd-chk" value="${i}" onchange="updateOutdatedBtn()"></td>
+        <td><b>${esc(u.model)}</b></td><td>${esc(u.installed_version)} (${esc(u.installed_released)})</td>
+        <td><span class="badge amber">${esc(u.latest_version)} (${esc(u.latest_released)})</span></td>
+        <td><button class="btn sm primary" onclick="dlOutdated(${i})">Update</button></td></tr>`).join('') +
+      '</tbody></table></div>';
+  } catch(e){ el.innerHTML = `<div class="badge red">${esc(e.message)}</div>`; }
+}
+async function searchCatalog(){
+  closeOsk();
+  const q = document.getElementById('d-search-q').value;
+  const el = document.getElementById('d-search-results');
+  el.innerHTML = '<div style="color:var(--muted);padding:6px">Searching catalogs…</div>';
+  try {
+    const hits = await api('/api/drivers/search?q=' + encodeURIComponent(q));
+    searchHits = hits || [];
+    if(!searchHits.length){ el.innerHTML = '<div style="color:var(--muted);padding:6px">No catalog matches.</div>'; return; }
+    el.innerHTML = `<div class="scroll" style="max-height:240px"><table><thead><tr><th>Model</th><th>Vendor</th><th>Version</th><th>SKUs</th><th>Size</th><th></th></tr></thead><tbody>` +
+      searchHits.map((h, i) => `<tr>
+        <td><b>${esc(h.model)}</b></td><td>${esc(h.vendor)}</td><td>${esc(h.version)} (${esc(h.released)})</td>
+        <td style="font-size:12px">${esc(h.skus)}</td><td>${h.size_mb?h.size_mb+' MB':'-'}</td>
+        <td><button class="btn sm primary" onclick="dlSearchHit(${i})">Download</button></td></tr>`).join('') +
+      '</tbody></table></div>';
+  } catch(e){ el.innerHTML = `<div class="badge red">${esc(e.message)}</div>`; }
+}
+async function dlPack(p){
+  const body = {
+    vendor: p.vendor, model: p.model, url: p.url, page_url: p.page_url || '',
+    version: p.latest_version || p.version || '', released: p.latest_released || p.released || '',
+    skus: p.skus || '', md5: p.md5 || '', folder_name: p.folder || ''
+  };
+  try { await api('/api/drivers/download', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}); pollJob(); scrollToDriverLog(); }
+  catch(e){ alert(e.message); }
+}
+async function rebuildGeneric(){
+  if(!confirm('Rebuild Drivers/.generic fallback tiers from all installed packs?')) return;
+  try { await api('/api/drivers/rebuild-generic', {method:'POST'}); pollJob(); scrollToDriverLog(); } catch(e){ alert(e.message); }
+}
+async function rebuildSku(){
+  try { const r = await api('/api/drivers/rebuild-sku', {method:'POST'}); alert(`Rebuilt sku-index.json (${r.skus} SKUs).`); loadDrivers(true); }
+  catch(e){ alert(e.message); }
+}
+
+// --- NETWORK / WI-FI ---
+async function loadNet(){
+  try {
+    const n = await api('/api/net/status');
+    const w = n.wifi || {};
+    document.getElementById('net-status').innerHTML =
+      `<div style="margin-bottom:10px">${w.connected ? `<span class="badge green">Wi-Fi Connected: ${esc(w.ssid)} (${esc(w.freq)}, ${esc(w.signal)})</span>` : '<span class="badge amber">Wi-Fi Not Connected</span>'}</div>` +
+      (n.interfaces||[]).map(i => `<div class="row" style="justify-content:space-between;padding:8px 10px;background:var(--panel2);border-radius:8px;margin-bottom:6px">
+        <div><b>${esc(i.name)}</b> <span class="badge">${esc(i.kind)}</span></div>
+        <div>${i.ips.length ? `<span class="badge green">${esc(i.ips.join(', '))}</span>` : `<span class="badge">${esc(i.state)}</span>`}</div>
+      </div>`).join('');
+    document.getElementById('net-saved').innerHTML = (n.saved_ssids||[]).map(s =>
+      `<div class="row" style="justify-content:space-between;padding:8px 10px;background:var(--panel2);border-radius:8px;margin-bottom:6px">
+        <b>${esc(s)}</b>
+        <button class="btn sm danger" onclick="forgetWifi('${esc(s)}')">Forget</button>
+      </div>`).join('') || '<div style="color:var(--muted)">No saved Wi-Fi networks.</div>';
+    document.getElementById('e-mode').value = n.eth_mode || 'dhcp';
+    if(n.eth_addresses && n.eth_addresses.length) document.getElementById('e-ip').value = n.eth_addresses[0];
+    toggleEthFields();
+    checkPortal(false);
+  } catch(e){ document.getElementById('net-status').textContent = e.message; }
+}
+async function checkPortal(showChecking){
+  const box = document.getElementById('portal-box');
+  if(!box) return;
+  if(showChecking) box.innerHTML = '<div class="alert warn">Checking internet &amp; captive portal…</div>';
+  try {
+    const r = await api('/api/net/portal');
+    if(r.status === 'online'){
+      box.innerHTML = `<div class="alert ok" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span><b>Internet Online ✓</b> — ${esc(r.message)}</span>
+        <button class="btn sm" onclick="openPortal('http://neverssl.com/')">Open Portal Browser</button>
+      </div>`;
+    } else if(r.status === 'captive'){
+      box.innerHTML = `<div class="alert warn">
+        <div style="font-weight:800;margin-bottom:6px">Guest Wi-Fi Captive Portal Detected</div>
+        <div style="font-size:13px;margin-bottom:8px">${esc(r.message)}</div>
+        <div class="row">
+          <button class="btn sm primary" onclick="openPortal('${esc(r.portal_url)}')">Open Wi-Fi Sign-In Portal</button>
+          <button class="btn sm" onclick="closePortal()">Close Portal</button>
+          <button class="btn sm amber" onclick="checkPortal(true)">Re-Check Internet</button>
+        </div>
+      </div>`;
+    } else {
+      box.innerHTML = `<div class="alert err" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span><b>Offline</b> — ${esc(r.message)}</span>
+        <button class="btn sm" onclick="openPortal('http://neverssl.com/')">Open Portal Anyway</button>
+      </div>`;
+    }
+  } catch(e){ box.innerHTML = ''; }
+}
+async function openPortal(url){
+  try {
+    await api('/api/net/open-portal', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({url})});
+  } catch(e){ alert('Could not open portal window: ' + e.message); }
+}
+async function closePortal(){
+  try { await api('/api/net/close-portal', {method:'POST'}); checkPortal(true); } catch(e){}
+}
+async function scanWifi(){
+  const el = document.getElementById('wifi-scan-list');
+  el.innerHTML = '<div style="color:var(--amber);padding:8px">Scanning nearby Wi-Fi networks…</div>';
+  try {
+    const nets = await api('/api/net/scan');
+    el.innerHTML = '<div class="scroll" style="max-height:220px">' + (nets.map(n =>
+      `<div class="wifi-item" onclick="pickSsid('${esc(n.ssid)}')">
+        <div><b>${esc(n.ssid)}</b> <span class="badge teal">${esc(n.band)}</span> <span class="badge">${esc(n.security)}</span></div>
+        <span class="badge green">${n.signal_dbm} dBm</span>
+      </div>`).join('') || '<div class="empty">No Wi-Fi networks found.</div>') + '</div>';
+  } catch(e){ el.innerHTML = `<div class="badge red">${esc(e.message)}</div>`; }
+}
+function pickSsid(ssid){
+  document.getElementById('w-ssid').value = ssid;
+  const pw = document.getElementById('w-pass');
+  pw.focus();
+  openOsk(pw);
+}
+async function connectWifi(){
+  closeOsk();
+  const ssid = document.getElementById('w-ssid').value.trim();
+  const password = document.getElementById('w-pass').value;
+  if(!ssid) return alert('Enter or select a Wi-Fi SSID.');
+  const msg = document.getElementById('w-msg');
+  msg.textContent = `Connecting to ${ssid}… (applying netplan)`;
+  document.getElementById('btn-wconn').disabled = true;
+  try {
+    const st = await api('/api/net/wifi', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ssid, password})});
+    msg.textContent = st.wifi && st.wifi.connected ? `Connected to ${st.wifi.ssid}!` : 'Saved to netplan (waiting for AP association).';
+    document.getElementById('w-pass').value = '';
+    loadNet(); loadSys();
+    // Auto-pop Guest Wi-Fi captive portal if sign-in is required
+    try {
+      const p = await api('/api/net/portal');
+      if(p.status === 'captive'){
+        msg.textContent = `Connected to ${ssid} — opening Guest Wi-Fi sign-in portal…`;
+        openPortal(p.portal_url);
+      }
+    } catch(_){}
+  } catch(e){ msg.textContent = 'Error: ' + e.message; }
+  finally { document.getElementById('btn-wconn').disabled = false; }
+}
+async function forgetWifi(ssid){
+  if(!confirm(`Forget saved Wi-Fi "${ssid}"?`)) return;
+  try { await api('/api/net/forget', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ssid})}); loadNet(); }
+  catch(e){ alert(e.message); }
+}
+function toggleEthFields(){
+  const st = document.getElementById('e-mode').value === 'static';
+  for(const id of ['e-ip','e-gw','e-dns']) document.getElementById(id).style.display = st ? '' : 'none';
+}
+async function saveEth(){
+  closeOsk();
+  const body = {
+    mode: document.getElementById('e-mode').value,
+    address: document.getElementById('e-ip').value,
+    gateway: document.getElementById('e-gw').value,
+    dns: document.getElementById('e-dns').value
+  };
+  try { await api('/api/net/eth', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}); alert('Ethernet settings applied.'); loadNet(); loadSys(); }
+  catch(e){ alert(e.message); }
+}
+
+// --- USB LOG EXPORT & POWER ---
+async function loadUsbExport(){
+  const el = document.getElementById('usb-export-list');
+  try {
+    const list = await api('/api/export/usb');
+    if(!list.length){
+      el.innerHTML = '<div class="empty" style="padding:16px">No USB flash drive plugged in. Insert a FAT32/exFAT/NTFS USB drive and tap Refresh USB.</div>';
+      return;
+    }
+    el.innerHTML = list.map(u => `<div class="disk-item">
+      <div>
+        <div style="font-weight:800">${esc(u.label)} (${esc(u.path)} · ${u.size_gb} GB ${esc(u.fstype.toUpperCase())})</div>
+        <div style="color:var(--muted);font-size:13px">${esc(u.model)}</div>
+      </div>
+      <button class="btn primary" onclick="doUsbExport('${esc(u.path)}')">Copy Logs Here</button>
+    </div>`).join('');
+  } catch(e){ el.innerHTML = `<div class="badge red">${esc(e.message)}</div>`; }
+}
+async function doUsbExport(part){
+  const msg = document.getElementById('usb-export-msg');
+  msg.innerHTML = '<span class="badge amber">Copying logs &amp; certificates and syncing USB…</span>';
+  try {
+    const r = await api('/api/export/usb', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({part})});
+    msg.innerHTML = `<span class="badge green">Copied ${r.files_copied} file(s) (${r.total_kb} KB) to ${esc(r.label)}\\${esc(r.folder)} — Unmounted &amp; safe to unplug USB!</span>`;
+  } catch(e){ msg.innerHTML = `<span class="badge red">Export failed: ${esc(e.message)}</span>`; }
+}
+async function powerAction(action){
+  if(!confirm(`Are you sure you want to ${action === 'reboot' ? 'REBOOT' : 'SHUT DOWN'} the WipeBench Kiosk?`)) return;
+  try { await api('/api/system/' + action, {method:'POST'}); alert(action === 'reboot' ? 'Rebooting…' : 'Shutting down…'); }
+  catch(e){ alert(e.message); }
+}
+async function gitUpdateKiosk(){
+  const btn = document.getElementById('btn-git-upd');
+  const msg = document.getElementById('git-upd-msg');
+  if(!confirm('Check Git for a newer WipeBench Kiosk version and install if newer?')) return;
+  btn.disabled = true;
+  msg.innerHTML = '<span class="badge amber">Checking Git for updates (and patching stick images if newer)…</span>';
+  try {
+    const r = await api('/api/system/git-update', {method:'POST'});
+    if (r.status === 'up_to_date') {
+      msg.innerHTML = `<span class="badge green">${esc(r.message || 'Already up to date.')}</span>`;
+      btn.disabled = false;
+    } else if (r.status === 'downgrade_blocked') {
+      msg.innerHTML = `<span class="badge amber">${esc(r.message || 'Git version is older — skipped.')}</span>`;
+      btn.disabled = false;
+    } else {
+      const imgNote = r.images_patched ? ' · stick images patched' : '';
+      msg.innerHTML = `<span class="badge green">Updated to ${esc(r.new_version)} (${esc(r.commit)})${imgNote} — restarting UI…</span>`;
+      setTimeout(() => location.reload(), 4500);
+    }
+  } catch(e){
+    msg.innerHTML = `<span class="badge red">Update failed: ${esc(e.message)}</span>`;
+    btn.disabled = false;
+  }
+}
+
+// --- JOBS & SYSTEM ---
+let lastJobRunning = false;
+async function pollJob(){
+  try {
+    const j = await api('/api/job');
+    for(const suf of ['b','d','p']){
+      const js = document.getElementById('j-status-'+suf); if(!js) continue;
+      js.textContent = j.status;
+      js.className = 'badge ' + (j.status==='done'?'green':j.status==='error'?'red':j.status==='running'?'amber':'');
+      document.getElementById('j-title-'+suf).textContent = j.title || 'No active job.';
+      document.getElementById('j-bar-'+suf).style.width = (j.pct||0) + '%';
+      const st = document.getElementById('j-step-'+suf); if(st) st.textContent = j.error ? ('ERROR: '+j.error) : (j.step||'');
+      const lg = document.getElementById('j-log-'+suf);
+      lg.textContent = (j.logs||[]).join('\n');
+      lg.scrollTop = lg.scrollHeight;
+    }
+    document.getElementById('btn-build').disabled = j.running;
+    document.getElementById('btn-sync').disabled = j.running;
+    const bu = document.getElementById('btn-upgrade'); if(bu) bu.disabled = j.running;
+    const bw = document.getElementById('btn-dl-wim'); if(bw) bw.disabled = j.running;
+    if (lastJobRunning && !j.running) {
+      if (j.kind === 'upgrade' || j.kind === 'build' || j.kind === 'sync') {
+        loadDisks();
+      } else if (j.kind === 'wim' && typeof loadWimInfo === 'function') {
+        loadWimInfo();
+      } else if ((j.kind === 'generic' || j.kind === 'drivers') && typeof loadDrivers === 'function') {
+        loadDrivers();
+      }
+    }
+    lastJobRunning = !!j.running;
+  } catch(e){}
+}
+async function loadSys(){
+  try {
+    const s = await api('/api/system');
+    document.getElementById('p-disk').textContent = `Free: ${s.disk_free_gb} / ${s.disk_total_gb} GB`;
+    const pm = document.getElementById('p-model');
+    if(pm && s.host_model) pm.textContent = s.host_model;
+    const net = s.net || {};
+    const ips = (net.interfaces||[]).filter(i=>i.ips.length).map(i=>`${i.kind==='wifi'?'WiFi':'Eth'}:${i.ips[0].split('/')[0]}`).join(' · ');
+    document.getElementById('p-ip').textContent = ips || 'Offline';
+    document.getElementById('p-ip').className = 'pill ' + (ips ? 'ok' : 'warn');
+    document.getElementById('sys-kv').innerHTML = `
+      <div class="k">Host</div><div class="v">${esc(s.hostname)} (${esc(s.host_model)} · SN ${esc(s.host_serial)})</div>
+      <div class="k">Kiosk Build</div><div class="v">${esc(s.version_str || '')}</div>
+      <div class="k">Git Source</div><div class="v">${esc((s.brand && s.brand.git_repo_url) || '')} (${esc((s.brand && s.brand.git_branch) || 'main')})</div>
+      <div class="k">Network</div><div class="v">${esc(ips || 'Offline')} ${net.wifi&&net.wifi.connected?'('+esc(net.wifi.ssid)+')':''}</div>
+      <div class="k">NVMe Storage</div><div class="v">${s.disk_used_gb} GB used / ${s.disk_free_gb} GB free (${s.disk_total_gb} GB total)</div>
+      <div class="k">Overwrite Engine</div><div class="v">${s.killdisk_ready?'nwipe Ready (NIST 800-88 Rev. 1 Clear)':'Missing'}</div>
+      <div class="k">Certificates</div><div class="v">${s.cert_count} file(s) ready for USB export</div>
+      <div class="k">Image Set</div><div class="v">${(s.variants.variants||[]).map(v=>v.variant).join(', ')||'syncing'} · WinPE:${s.variants.has_winpe?'OK':'no'} · WIM:${s.variants.install_wim_gb}GB</div>`;
+  } catch(e){}
+}
+
+// --- WIPEBENCH 2.0 (THIS PC) ---
+let pcInfoCache = null;
+let pcCountdownTimer = null;
+let pcCountdownSec = 0;
+
+function cancelPcCountdown(){
+  if(pcCountdownTimer){ clearInterval(pcCountdownTimer); pcCountdownTimer = null; }
+  const cd = document.getElementById('pc-countdown');
+  if(cd) cd.innerHTML = '<div class="alert warn">Auto-countdown cancelled. Choose an action below or switch tabs.</div>';
+}
+
+function startPcCountdown(mode){
+  cancelPcCountdown();
+  pcCountdownSec = 10;
+  const cd = document.getElementById('pc-countdown');
+  const label = mode === 'wipeonly' ? 'WIPE ONLY (no Windows)' : 'WIPE + PURE-LINUX WINDOWS 11 REIMAGE';
+  const tick = () => {
+    if(pcCountdownSec <= 0){
+      clearInterval(pcCountdownTimer); pcCountdownTimer = null;
+      cd.innerHTML = '';
+      startPcRun(mode, true);
+      return;
+    }
+    cd.innerHTML = `<div class="alert err" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+      <div><b>AUTO-STARTING ${label} IN ${pcCountdownSec}s…</b> (All internal drives will be erased)</div>
+      <div class="row">
+        <button class="btn sm danger" onclick="cancelPcCountdown();startPcRun('${mode}', true)">Start Now</button>
+        <button class="btn sm" onclick="cancelPcCountdown()">Cancel [Esc]</button>
+      </div>
+    </div>`;
+    pcCountdownSec -= 1;
+  };
+  tick();
+  pcCountdownTimer = setInterval(tick, 1000);
+}
+
+async function loadPcInfo(autoStart){
+  try {
+    const p = await api('/api/pc/info');
+    pcInfoCache = p;
+    const navPc = document.getElementById('nav-pc');
+    if(!p.usb_booted){
+      if(navPc) navPc.style.display = 'none';
+      return;
+    }
+    if(navPc) navPc.style.display = '';
+    const h = p.host || {};
+    const drv = p.driver_pack || {};
+    const drives = p.drives || [];
+    const body = document.getElementById('pc-body');
+    body.className = '';
+    const driveList = drives.length
+      ? drives.map(d => `${esc(d.dev)} — ${esc(d.model)} (${d.size_gb} GB ${esc(d.tran.toUpperCase())}, SN ${esc(d.serial)})`).join('<br>')
+      : '<span class="badge red">No internal non-USB drive detected (check BIOS AHCI/NVMe)</span>';
+    const panaBadge = h.is_panasonic ? '<span class="badge amber">Panasonic — Wipe Only (No Windows)</span>' : '';
+    const dellBadge = h.is_dell ? `<span class="badge teal">Dell BIOS AHCI/NVMe (${p.has_cctk?'CCTK Ready':'no CCTK'})</span>` : '';
+    const drvBadge = drv.folder ? `<span class="badge green">Drivers: ${esc(drv.folder)} (${esc(drv.source)}${drv.infs?', '+drv.infs+' INFs':''})</span>` : '<span class="badge amber">No driver pack matched</span>';
+    body.innerHTML = `
+      <div class="row" style="margin-bottom:10px">${dellBadge} ${panaBadge} ${drvBadge}</div>
+      <div class="kv">
+        <div class="k">Machine</div><div class="v">${esc(h.vendor)} ${esc(h.model)} (BIOS ${esc(h.bios_version||'-')})</div>
+        <div class="k">Serial / SKU</div><div class="v" style="color:var(--amber);font-size:17px">${esc(h.serial)} · SKU ${esc(h.sku||'n/a')}</div>
+        <div class="k">Internal Drives</div><div class="v">${driveList}</div>
+        <div class="k">Windows Target</div><div class="v">${h.is_panasonic ? 'None (Panasonic = Wipe Only)' : esc(h.wim_edition) + (p.has_wim ? ' — Zero-WinPE Ready' : ' — install.wim missing')}</div>
+      </div>
+      <div class="row" style="margin-top:14px">
+        ${!h.is_panasonic ? `<button class="btn amber big" style="flex:2" ${drives.length && p.has_wim ? '' : 'disabled'} onclick="confirmPcRun('reimage')">WIPE + REIMAGE WINDOWS 11 (Zero-WinPE)</button>` : ''}
+        <button class="btn danger big" style="flex:1" ${drives.length ? '' : 'disabled'} onclick="confirmPcRun('wipeonly')">WIPE ONLY (No Windows)</button>
+      </div>`;
+    if(autoStart && (p.boot_mode === 'v2auto' || p.boot_mode === 'v2wipeonly')){
+      showTab('pc', navPc);
+      if(drives.length){
+        const runMode = (p.boot_mode === 'v2wipeonly' || h.is_panasonic) ? 'wipeonly' : 'reimage';
+        startPcCountdown(runMode);
+      }
+    }
+  } catch(e){}
+}
+
+function confirmPcRun(mode){
+  cancelPcCountdown();
+  const h = (pcInfoCache && pcInfoCache.host) || {};
+  const label = mode === 'wipeonly' ? 'WIPE ONLY' : 'WIPE + REIMAGE WINDOWS 11';
+  if(!confirm(`ERASE ALL INTERNAL DRIVES on ${h.vendor||''} ${h.model||''} (SN ${h.serial||''}) and run ${label}?`)) return;
+  startPcRun(mode, false);
+}
+
+async function startPcRun(mode, autoReboot){
+  try {
+    await api('/api/pc/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({mode, auto_reboot: !!autoReboot})});
+    pollJob();
+  } catch(e){ alert('Start failed: ' + e.message); }
+}
+
+pollDock(); loadLog(); loadSys(); pollJob(); loadPcInfo(true);
+setInterval(pollDock, 2500);
+setInterval(pollJob, 2000);
+setInterval(()=>{ loadSys(); loadLog(); }, 10000);
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj))
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        p = u.path
+        qs = parse_qs(u.query)
+        try:
+            if p == "/":
+                b = br.load_brand()
+                logo_html = (
+                    f'<img src="/brand-logo.png" alt="{b["org_name"] or b["app_title"]}" class="brand-logo"><span class="sep"></span>'
+                    if b["has_logo"] else ""
+                )
+                page = (
+                    HTML.replace("__VERSION_STR__", ver.VERSION_STR)
+                    .replace("__PAGE_TITLE__", b["page_title"])
+                    .replace("__APP_TITLE__", b["app_title"])
+                    .replace("__BRAND_LOGO_HTML__", logo_html)
+                )
+                return self._send(200, page, "text/html; charset=utf-8")
+            if p == "/brand-logo.png":
+                if os.path.isfile(br.BRAND_LOGO):
+                    return self._send(200, open(br.BRAND_LOGO, "rb").read(), "image/png")
+                return self._json(404, {"error": "logo not found"})
+            if p == "/api/dock/status":
+                force = (parse_qs(u.query).get("force", ["0"])[0] == "1")
+                return self._json(200, dock_status(force=force))
+            if p == "/api/dock/log":
+                return self._json(200, list(reversed(dw.read_log())))
+            if p == "/wipe-log.csv":
+                raw = open(dw.LOG, "rb").read() if os.path.isfile(dw.LOG) else (",".join(dw.COLS) + "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv")
+                self.send_header("Content-Disposition", 'attachment; filename="wipe-log.csv"')
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if p == "/api/pc/info":
+                return self._json(200, pw.pc_overview())
+            if p == "/api/build/disks":
+                return self._json(200, sb.list_disks())
+            if p == "/api/build/variants":
+                return self._json(200, sb.list_variants())
+            if p == "/api/drivers/audit":
+                force = qs.get("force", ["0"])[0] == "1"
+                if force or not AUDIT_CACHE["data"] or time.time() - AUDIT_CACHE["ts"] > 60:
+                    AUDIT_CACHE["data"] = dm.audit()
+                    AUDIT_CACHE["ts"] = time.time()
+                return self._json(200, AUDIT_CACHE["data"])
+            if p == "/api/drivers/updates":
+                force = qs.get("force", ["0"])[0] == "1"
+                return self._json(200, dm.check_updates(force=force))
+            if p == "/api/drivers/search":
+                return self._json(200, dm.search_catalog(qs.get("q", [""])[0]))
+            if p == "/api/net/status":
+                return self._json(200, nm.get_status())
+            if p == "/api/net/scan":
+                return self._json(200, nm.scan_wifi())
+            if p == "/api/net/portal":
+                return self._json(200, nm.check_captive_portal())
+            if p == "/api/export/usb":
+                return self._json(200, ue.list_usb_targets())
+            if p == "/api/wim/info":
+                return self._json(200, wm.current_wim_info())
+            if p == "/api/wim/check":
+                return self._json(200, wm.check_microsoft_latest())
+            if p == "/api/job":
+                with JOB_LOCK:
+                    out = dict(JOB_STATE)
+                    out["logs"] = list(JOB_STATE["logs"])
+                return self._json(200, out)
+            if p == "/api/system":
+                return self._json(200, sys_info())
+            return self._json(404, {"error": "Not found"})
+        except Exception as e:
+            return self._json(500, {"error": str(e)})
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        p = u.path
+        try:
+            body = self._body()
+            if p == "/api/dock/wipe":
+                serial = body.get("serial", "")
+                if not serial:
+                    return self._json(400, {"error": "serial required"})
+                start_dock_wipe(serial, note=body.get("note", ""), force_killdisk=bool(body.get("force_killdisk", False)))
+                return self._json(200, {"ok": True})
+            if p == "/api/dock/cancel":
+                dw.cancel_wipe()
+                return self._json(200, {"ok": True})
+            if p == "/api/dock/flag-destroy":
+                serial = body.get("serial", "")
+                if not serial:
+                    return self._json(400, {"error": "serial required"})
+                row = dw.cmd_flag_destroy(serial, note=body.get("note", "Flagged for physical destruction by operator"))
+                DOCK_STATE.update(phase="idle", pct=0, step="", error="")
+                return self._json(200, {"ok": True, "row": row})
+            if p == "/api/pc/start":
+                mode = body.get("mode", "auto")
+                auto_reboot = bool(body.get("auto_reboot", True))
+                _start_job(
+                    "pcwipe",
+                    f"WipeBench 2.0 ({mode}) — This PC",
+                    lambda: pw.run_pc_workflow(
+                        mode=mode, auto_reboot=auto_reboot,
+                        log_cb=_job_log, progress_cb=_job_prog,
+                    ),
+                )
+                return self._json(200, {"ok": True})
+            if p == "/api/build/start":
+                dev = body.get("dev", "")
+                variant = body.get("variant", "standard")
+                drivers_mode = body.get("drivers_mode", "full")
+                include_custom = bool(body.get("include_custom", False))
+                skip_payload = bool(body.get("skip_payload", False))
+                _start_job(
+                    "build",
+                    f"Build WipeBench ({variant}, {drivers_mode}) on {dev}",
+                    lambda: sb.build_stick(
+                        dev, variant=variant, drivers_mode=drivers_mode,
+                        include_custom=include_custom, skip_payload=skip_payload,
+                        log_cb=_job_log, progress_cb=_job_prog,
+                    ),
+                )
+                return self._json(200, {"ok": True})
+            if p == "/api/build/check-stick":
+                dev = body.get("dev", "")
+                variant = body.get("variant", "standard")
+                if not dev:
+                    return self._json(400, {"error": "dev is required"})
+                return self._json(200, sb.inspect_stick(dev, variant=variant))
+            if p == "/api/build/upgrade":
+                dev = body.get("dev", "")
+                variant = body.get("variant", "standard")
+                drivers_mode = body.get("drivers_mode", "full")
+                include_wim = bool(body.get("include_wim", False))
+                include_kiosk = bool(body.get("include_kiosk", True))
+                force_p2 = bool(body.get("force_p2", False))
+                _start_job(
+                    "upgrade",
+                    f"Upgrade WipeBench Stick ({variant}, {drivers_mode}) on {dev}",
+                    lambda: sb.upgrade_stick(
+                        dev, variant=variant, drivers_mode=drivers_mode,
+                        include_wim=include_wim, include_kiosk=include_kiosk,
+                        force_p2=force_p2,
+                        log_cb=_job_log, progress_cb=_job_prog,
+                    ),
+                )
+                return self._json(200, {"ok": True})
+            if p == "/api/build/sync":
+                dev = body.get("dev", "")
+                drivers_mode = body.get("drivers_mode", "full")
+                _start_job(
+                    "sync",
+                    f"Sync Drivers ({drivers_mode}) to {dev}",
+                    lambda: sb.sync_drivers_to_stick(
+                        dev, drivers_mode=drivers_mode, log_cb=_job_log, progress_cb=_job_prog,
+                    ),
+                )
+                return self._json(200, {"ok": True})
+            if p == "/api/drivers/download-batch":
+                packs = body.get("packs") or []
+                if not packs:
+                    return self._json(400, {"error": "packs list required"})
+                def run_batch():
+                    ok_n, fail_n = 0, 0
+                    total = len(packs)
+                    for idx, pk in enumerate(packs, 1):
+                        _job_prog(int(100 * (idx - 1) / total), f"[{idx}/{total}] Updating {pk.get('model','pack')}…")
+                        try:
+                            dm.download_pack(
+                                vendor=pk.get("vendor", "Dell"),
+                                model=pk.get("model", ""),
+                                url=pk.get("url", ""),
+                                version=pk.get("version", ""),
+                                released=pk.get("released", ""),
+                                skus=pk.get("skus", ""),
+                                md5=pk.get("md5", ""),
+                                folder_name=pk.get("folder_name", ""),
+                                page_url=pk.get("page_url", ""),
+                                log_cb=_job_log,
+                            )
+                            ok_n += 1
+                        except Exception as e:
+                            _job_log(f"ERROR updating {pk.get('model','')}: {e}")
+                            fail_n += 1
+                    _job_prog(95, "Rebuilding SKU index…")
+                    try:
+                        dm.rebuild_sku_index()
+                    except Exception as e:
+                        _job_log(f"SKU index note: {e}")
+                    _job_prog(100, f"Batch complete: {ok_n} updated, {fail_n} failed")
+                    return {"updated": ok_n, "failed": fail_n, "total": total}
+                _start_job("driver_batch", f"Update {len(packs)} Driver Pack(s)", run_batch)
+                return self._json(200, {"ok": True})
+            if p == "/api/drivers/download":
+                model = body.get("model", "")
+                url = body.get("url", "")
+                if not model or not url:
+                    return self._json(400, {"error": "model and url required"})
+                _start_job(
+                    "driver_dl",
+                    f"Download Driver Pack: {model}",
+                    lambda: dm.download_pack(
+                        vendor=body.get("vendor", "Dell"),
+                        model=model, url=url,
+                        version=body.get("version", ""),
+                        released=body.get("released", ""),
+                        skus=body.get("skus", ""),
+                        md5=body.get("md5", ""),
+                        folder_name=body.get("folder_name", ""),
+                        page_url=body.get("page_url", ""),
+                        log_cb=_job_log,
+                    ),
+                )
+                return self._json(200, {"ok": True})
+            if p == "/api/drivers/rebuild-generic":
+                _start_job("generic", "Rebuild .generic fallback driver tiers", lambda: dm.rebuild_generic(log_cb=_job_log))
+                return self._json(200, {"ok": True})
+            if p == "/api/drivers/rebuild-sku":
+                n = dm.rebuild_sku_index()
+                AUDIT_CACHE["ts"] = 0
+                return self._json(200, {"ok": True, "skus": n})
+            if p == "/api/net/wifi":
+                return self._json(200, nm.connect_wifi(body.get("ssid", ""), body.get("password", "")))
+            if p == "/api/net/forget":
+                return self._json(200, nm.forget_wifi(body.get("ssid", "")))
+            if p == "/api/net/eth":
+                return self._json(200, nm.set_ethernet(
+                    body.get("mode", "dhcp"), body.get("address", ""),
+                    body.get("gateway", ""), body.get("dns", ""),
+                ))
+            if p == "/api/net/open-portal":
+                return self._json(200, nm.open_captive_portal(body.get("url", "")))
+            if p == "/api/net/close-portal":
+                return self._json(200, nm.close_captive_portal())
+            if p == "/api/export/usb":
+                return self._json(200, ue.export_logs(body.get("part", "")))
+            if p == "/api/wim/update":
+                _start_job(
+                    "wim_update",
+                    "Download Latest Windows 11 Business WIM from Microsoft",
+                    lambda: wm.download_and_update_wim(log_cb=_job_log, progress_cb=_job_prog),
+                )
+                return self._json(200, {"ok": True})
+            if p == "/api/system/git-update":
+                res = git_self_update(force=bool(body.get("force", False)))
+                if res.get("restarting"):
+                    threading.Timer(1.5, lambda: subprocess.run(["systemctl", "restart", "wipebench-station"])).start()
+                return self._json(200, res)
+            if p == "/api/system/reboot":
+                threading.Timer(1.0, lambda: subprocess.run(["systemctl", "reboot"])).start()
+                return self._json(200, {"ok": True})
+            if p == "/api/system/poweroff":
+                threading.Timer(1.0, lambda: subprocess.run(["systemctl", "poweroff"])).start()
+                return self._json(200, {"ok": True})
+            return self._json(404, {"error": "Not found"})
+        except Exception as e:
+            return self._json(400, {"error": str(e)})
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8080)
+    a = ap.parse_args()
+    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    print(f"WipeBench Kiosk {ver.VERSION_STR} listening on http://{a.host}:{a.port}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

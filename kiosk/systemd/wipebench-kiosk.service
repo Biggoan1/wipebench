@@ -1,0 +1,21 @@
+[Unit]
+Description=WipeBench Touchscreen Kiosk (tty1)
+After=systemd-user-sessions.service wipebench-station.service seatd.service
+Wants=wipebench-station.service
+Conflicts=getty@tty1.service
+
+[Service]
+User=john
+PAMName=login
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+ExecStart=/usr/local/bin/wipebench-kiosk
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
