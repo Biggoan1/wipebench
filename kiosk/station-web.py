@@ -146,6 +146,7 @@ def dock_status(force=False):
     out = dict(DOCK_STATE)
     out["log_count"] = len(dw.read_log())
     out["killdisk_ready"] = dw.has_killdisk()
+    out["wipe_policy"] = dw.load_wipe_policy()
     if DOCK_STATE["phase"] == "wiping":
         out["drive"] = DOCK_DRIVE["info"]
         return out
@@ -566,7 +567,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
   </div>
   <div class="pills">
     <span class="pill" id="p-dock">Dock: checking…</span>
-    <span class="pill" id="p-kd">Fallback: …</span>
+    <span class="pill" id="p-kd">Wipe: …</span>
     <span class="pill" id="p-disk">Disk: …</span>
     <span class="pill" id="p-ip">Net: …</span>
   </div>
@@ -1098,15 +1099,32 @@ document.addEventListener('focusin', e => { if(e.target && e.target.dataset && e
 
 // --- DOCK WIPE ---
 let lastDockState = null;
+let currentWipePolicy = null;
+
+function updateWipePill(ready, wp){
+  if (wp && wp.method_short) currentWipePolicy = wp;
+  const p = (wp && wp.method_short) ? wp : currentWipePolicy;
+  const kdPill = document.getElementById('p-kd');
+  if (!kdPill) return;
+  if (!ready) {
+    kdPill.textContent = 'Wipe: Missing nwipe';
+    kdPill.className = 'pill warn';
+    return;
+  }
+  if (p && p.method_short) {
+    kdPill.textContent = `Wipe: ${p.firmware_purge_first === false ? 'Overwrite · ' : 'Purge→'}${p.method_short}`;
+  } else {
+    kdPill.textContent = 'Wipe: NIST Clear (zero)';
+  }
+  kdPill.className = 'pill ok';
+}
 
 async function pollDock(force=false){
   try {
     const s = await api(force ? '/api/dock/status?force=1' : '/api/dock/status');
     lastDockState = s;
     const pill = document.getElementById('p-dock');
-    const kdPill = document.getElementById('p-kd');
-    kdPill.textContent = s.killdisk_ready ? 'Fallback: NIST Clear Ready' : 'Fallback: Missing';
-    kdPill.className = 'pill ' + (s.killdisk_ready ? 'ok' : 'warn');
+    updateWipePill(s.killdisk_ready, s.wipe_policy);
     const body = document.getElementById('dock-body');
     if(s.phase === 'wiping'){
       pill.className = 'pill warn'; pill.textContent = 'Dock: WIPING ' + s.pct + '%';
@@ -1960,11 +1978,7 @@ async function loadSys(){
     if (wpStrat && document.activeElement !== wpStrat) wpStrat.value = (wp.firmware_purge_first === false) ? 'overwrite_only' : 'firmware_first';
     if (wpMeth && document.activeElement !== wpMeth && wp.overwrite_method) wpMeth.value = wp.overwrite_method;
     if (wpVer && document.activeElement !== wpVer && wp.verify_mode) wpVer.value = wp.verify_mode;
-    const kdPill = document.getElementById('p-kd');
-    if (kdPill && wp.method_short) {
-      kdPill.textContent = s.killdisk_ready ? `Wipe: ${wp.firmware_purge_first === false ? 'Overwrite · ' : 'Purge→'}${wp.method_short}` : 'Wipe: Missing nwipe';
-      kdPill.className = 'pill ' + (s.killdisk_ready ? 'ok' : 'warn');
-    }
+    updateWipePill(s.killdisk_ready, wp);
     document.getElementById('sys-kv').innerHTML = `
       <div class="k">Host</div><div class="v">${esc(s.hostname)} (${esc(s.host_model)} · SN ${esc(s.host_serial)})</div>
       <div class="k">Kiosk Build</div><div class="v">${esc(s.version_str || '')}</div>
