@@ -620,7 +620,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
   <section id="tab-build" class="tab">
     <div class="grid2">
       <div class="card">
-        <h2><span>Target USB Disk</span><button class="btn sm" onclick="loadDisks()">Refresh Disks</button></h2>
+        <h2><span>Target USB Disk</span><button class="btn sm" onclick="loadDisks(true)">Refresh Disks</button></h2>
         <div id="disk-list">Loading disks…</div>
       </div>
       <div class="card">
@@ -1292,37 +1292,54 @@ async function loadLog(){
 }
 
 // --- BUILD STICK ---
-async function loadDisks(){
-  try {
-    disksCache = await api('/api/build/disks');
-    const el = document.getElementById('disk-list');
-    el.innerHTML = disksCache.map(d => {
-      const cls = d.eligible ? (selectedDisk===d.path?'disk-item selected':'disk-item') : 'disk-item locked';
-      let badge;
-      if (!d.eligible) {
-        badge = `<span class="badge red">${esc(d.reason)}</span>`;
-      } else if (d.is_wipebench) {
-        if (d.linux_up_to_date) {
-          badge = `<span class="badge green">UP TO DATE (v${esc(d.stick_version)})</span>`;
-        } else if (d.stick_version) {
-          badge = `<span class="badge amber">UPDATE: v${esc(d.stick_version)} → v${esc(d.kiosk_version)}</span>`;
-        } else {
-          badge = '<span class="badge teal">EXISTING WIPEBENCH</span>';
-        }
+function renderDisks(){
+  const el = document.getElementById('disk-list');
+  el.innerHTML = disksCache.map(d => {
+    const cls = d.eligible ? (selectedDisk===d.path?'disk-item selected':'disk-item') : 'disk-item locked';
+    let badge;
+    if (!d.eligible) {
+      badge = `<span class="badge red">${esc(d.reason)}</span>`;
+    } else if (d.is_wipebench) {
+      if (d.linux_up_to_date) {
+        badge = `<span class="badge green">UP TO DATE (v${esc(d.stick_version)})</span>`;
+      } else if (d.stick_version) {
+        badge = `<span class="badge amber">UPDATE: v${esc(d.stick_version)} → v${esc(d.kiosk_version)}</span>`;
       } else {
-        badge = '<span class="badge green">ELIGIBLE USB</span>';
+        badge = '<span class="badge teal">EXISTING WIPEBENCH</span>';
       }
-      return `<div class="${cls}" onclick="${d.eligible?`selectDisk('${esc(d.path)}')`:''}">
-        <div>
-          <div style="font-weight:800;font-size:16px">${esc(d.path)} — ${esc(d.model||d.vendor||'USB Disk')} (${d.size_gb} GB)</div>
-          <div style="color:var(--muted);font-size:13px">Bus: ${esc(d.tran)} ${d.usb_id?'· USB '+esc(d.usb_id):''} ${d.labels.length?'· Labels: '+esc(d.labels.join(', ')):''}</div>
-        </div>
+    } else {
+      badge = '<span class="badge green">ELIGIBLE USB</span>';
+    }
+    const hasWear = (d.percent_used !== null && d.percent_used !== undefined);
+    let healthBadge = '';
+    if (hasWear) {
+      const hCls = d.percent_used >= 90 ? 'red' : (d.percent_used >= 70 ? 'amber' : 'green');
+      const hrs = (d.power_on_hours !== null && d.power_on_hours !== undefined) ? ` · ${Number(d.power_on_hours).toLocaleString()} hrs` : '';
+      const tmp = (d.temperature_c !== null && d.temperature_c !== undefined) ? ` · ${d.temperature_c}°C` : '';
+      healthBadge = `<span class="badge ${hCls}">${d.percent_used}% used${hrs}${tmp}</span>`;
+    }
+    const titleModel = d.nvme_model || d.model || d.vendor || 'USB Disk';
+    const bridgeNote = (d.nvme_model && d.model && d.nvme_model !== d.model) ? ` · Bridge: ${d.model}` : '';
+    const snNote = d.nvme_serial ? ` · SN ${d.nvme_serial}` : '';
+    return `<div class="${cls}" onclick="${d.eligible?`selectDisk('${esc(d.path)}')`:''}">
+      <div>
+        <div style="font-weight:800;font-size:16px">${esc(d.path)} — ${esc(titleModel)} (${d.size_gb} GB)</div>
+        <div style="color:var(--muted);font-size:13px">Bus: ${esc(d.tran)}${esc(bridgeNote)}${d.usb_id?' · USB '+esc(d.usb_id):''}${esc(snNote)}${d.labels.length?' · Labels: '+esc(d.labels.join(', ')):''}</div>
+      </div>
+      <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex-shrink:0">
         ${badge}
-      </div>`;
-    }).join('') || '<div class="empty">No disks detected.</div>';
+        ${healthBadge}
+      </div>
+    </div>`;
+  }).join('') || '<div class="empty">No disks detected.</div>';
+}
+async function loadDisks(force=false){
+  try {
+    disksCache = await api(force ? '/api/build/disks?force=1' : '/api/build/disks');
+    renderDisks();
   } catch(e){ document.getElementById('disk-list').textContent = e.message; }
 }
-function selectDisk(p){ selectedDisk = p; loadDisks(); }
+function selectDisk(p){ selectedDisk = p; renderDisks(); }
 function scrollToBuildLog(){
   const el = document.getElementById('card-build-log');
   if(el) el.scrollIntoView({behavior:'smooth', block:'start'});
@@ -2154,7 +2171,10 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/pc/info":
                 return self._json(200, pw.pc_overview())
             if p == "/api/build/disks":
-                return self._json(200, sb.list_disks())
+                force = (parse_qs(u.query).get("force", ["0"])[0] == "1")
+                with JOB_LOCK:
+                    jrun = bool(JOB_STATE["running"])
+                return self._json(200, sb.list_disks(job_running=jrun, force_smart=force))
             if p == "/api/build/variants":
                 return self._json(200, sb.list_variants())
             if p == "/api/drivers/audit":
