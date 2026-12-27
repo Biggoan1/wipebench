@@ -431,11 +431,15 @@ def _erase_internal_drive(d, prof, log, prog_cb):
     for p in subprocess.check_output(["lsblk", "-ln", "-o", "PATH", dev], text=True).splitlines()[1:]:
         subprocess.run(["umount", "-lf", p.strip()], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    pol = dw.load_wipe_policy()
+    use_firmware = pol["firmware_purge_first"]
     purged = False
+    expect_zero = True
     technique, method, result, standard = "none", "-", "FAILED(no erase succeeded)", "-"
+    log(f"  Active Wipe Policy: {'Firmware Purge -> ' if use_firmware else 'Always Overwrite: '}{pol['method_label']} (verify={pol['verify_mode']})")
 
     # 1. Native NVMe firmware Purge (nvme-cli)
-    if d["is_nvme"] and shutil.which("nvme"):
+    if use_firmware and d["is_nvme"] and shutil.which("nvme"):
         for sanact, label in [(2, "NVMe Sanitize (block erase)"), (4, "NVMe Sanitize (crypto erase)")]:
             prog_cb(f"{d['name']}: {label}…")
             log(f"  Trying {label} via nvme-cli...")
@@ -479,7 +483,7 @@ def _erase_internal_drive(d, prof, log, prog_cb):
                     log("  NVMe Format NVM (SES=1) SUCCEEDED (0/65 non-zero).")
 
     # 2. Internal SATA firmware Purge (ATA Sanitize)
-    if (not purged) and (not d["is_nvme"]) and shutil.which("hdparm"):
+    if use_firmware and (not purged) and (not d["is_nvme"]) and shutil.which("hdparm"):
         hd = subprocess.run(["hdparm", "-I", dev], capture_output=True, text=True, timeout=15).stdout or ""
         if "BLOCK_ERASE_EXT" in hd:
             prog_cb(f"{d['name']}: ATA Sanitize (block erase)…")
@@ -491,20 +495,25 @@ def _erase_internal_drive(d, prof, log, prog_cb):
                     technique, method, result, standard = "ATA Sanitize (block erase)", "sanitize-block", "success", "NIST 800-88 Purge"
                     log("  ATA Sanitize (block erase) SUCCEEDED (0/65 non-zero).")
 
-    # 3. Automatic NIST 800-88 Clear Overwrite fallback (nwipe zero + full read-back verify)
+    # 3. Overwrite fallback (or primary when firmware_purge_first is disabled)
     if not purged:
-        log(f"  Falling back to NIST 800-88 Clear Overwrite (nwipe zero + verify) on {dev}...")
-        ok, why = dw._run_overwrite(dev, serial, size, progress=lambda n, s, p: prog_cb(f"{d['name']} {s}"))
-        technique, method = "NIST 800-88 Overwrite (nwipe zero + verify)", "zero+verify"
+        mkey = pol["overwrite_method"]
+        meta = dw.OVERWRITE_METHODS[mkey]
+        vmode = pol["verify_mode"]
+        expect_zero = bool(meta["expect_zero"])
+        log(f"  Running overwrite ({meta['label']}, verify={vmode}) on {dev}...")
+        ok, why = dw._run_overwrite(dev, serial, size, progress=lambda n, s, p: prog_cb(f"{d['name']} {s}"), policy=pol)
+        technique = f"Overwrite ({meta['label']}, verify={vmode})"
+        method = f"{meta['nwipe_arg']}+verify:{vmode}"
         if ok:
-            result, standard = "success", "NIST 800-88 Clear"
+            result, standard = "success", meta["standard"]
         elif why == "CANCELLED":
             result, standard = "CANCELLED(by operator)", "-"
         else:
             result, standard = f"FAILED(overwrite: {why})", "-"
 
     after = jm.sample(dev, 64) if result.startswith("success") else {"nonzero": "", "read_errors": ""}
-    if result == "success" and (after["nonzero"] or after["read_errors"]):
+    if result == "success" and (after["read_errors"] or (expect_zero and after["nonzero"])):
         if "crypto" not in technique.lower():
             result = f"FAILED(verify: {after['nonzero']} non-zero, {after['read_errors']} read errors)"
             standard = "-"

@@ -27,6 +27,130 @@ LOG_DIR = "/var/lib/dockwipe"
 LOG = os.path.join(LOG_DIR, "wipe-log.csv")
 CERT_DIR = os.path.join(LOG_DIR, "certificates")
 ATA_TEMP_PASS = "WipeBench"
+POLICY_PATHS = [
+    "/etc/wipebench-kiosk/wipe-policy.json",
+    os.path.join(LOG_DIR, "wipe-policy.json"),
+]
+
+OVERWRITE_METHODS = {
+    "zero": {
+        "nwipe_arg": "zero",
+        "label": "NIST 800-88 Clear (1-pass zeros)",
+        "short": "NIST Clear (zero)",
+        "standard": "NIST 800-88 Clear",
+        "passes": 1,
+        "expect_zero": True,
+    },
+    "one": {
+        "nwipe_arg": "one",
+        "label": "1-Pass Ones (0xFF)",
+        "short": "1-Pass Ones",
+        "standard": "NIST 800-88 Clear (0xFF)",
+        "passes": 1,
+        "expect_zero": False,
+    },
+    "random": {
+        "nwipe_arg": "random",
+        "label": "1-Pass PRNG Random Stream",
+        "short": "PRNG Random",
+        "standard": "NIST 800-88 Clear (PRNG)",
+        "passes": 1,
+        "expect_zero": False,
+    },
+    "dodshort": {
+        "nwipe_arg": "dodshort",
+        "label": "DoD 5220.22-M Short (3-pass)",
+        "short": "DoD 3-Pass",
+        "standard": "DoD 5220.22-M (3-pass)",
+        "passes": 3,
+        "expect_zero": False,
+    },
+    "dod": {
+        "nwipe_arg": "dod522022m",
+        "label": "DoD 5220.22-M (7-pass)",
+        "short": "DoD 7-Pass",
+        "standard": "DoD 5220.22-M (7-pass)",
+        "passes": 7,
+        "expect_zero": False,
+    },
+    "ops2": {
+        "nwipe_arg": "ops2",
+        "label": "RCMP TSSIT OPS-II (7-pass)",
+        "short": "RCMP OPS-II",
+        "standard": "RCMP TSSIT OPS-II",
+        "passes": 7,
+        "expect_zero": False,
+    },
+    "gutmann": {
+        "nwipe_arg": "gutmann",
+        "label": "Gutmann (35-pass)",
+        "short": "Gutmann 35-Pass",
+        "standard": "Gutmann 35-pass",
+        "passes": 35,
+        "expect_zero": False,
+    },
+}
+
+DEFAULT_WIPE_POLICY = {
+    "firmware_purge_first": True,
+    "overwrite_method": "zero",
+    "verify_mode": "last",
+}
+
+
+def load_wipe_policy():
+    """Load persisted wipe method policy (shared by Dock Wipe and WipeBench 2.0)."""
+    pol = dict(DEFAULT_WIPE_POLICY)
+    for p in POLICY_PATHS:
+        if os.path.isfile(p):
+            try:
+                data = json.loads(open(p, "r", encoding="utf-8").read())
+                if isinstance(data, dict):
+                    if "firmware_purge_first" in data:
+                        pol["firmware_purge_first"] = bool(data["firmware_purge_first"])
+                    if data.get("overwrite_method") in OVERWRITE_METHODS:
+                        pol["overwrite_method"] = data["overwrite_method"]
+                    if data.get("verify_mode") in ("last", "all", "off"):
+                        pol["verify_mode"] = data["verify_mode"]
+                break
+            except Exception:
+                pass
+    meta = OVERWRITE_METHODS[pol["overwrite_method"]]
+    pol["method_label"] = meta["label"]
+    pol["method_short"] = meta["short"]
+    pol["method_standard"] = meta["standard"]
+    pol["expect_zero"] = meta["expect_zero"]
+    return pol
+
+
+def save_wipe_policy(firmware_purge_first=True, overwrite_method="zero", verify_mode="last"):
+    """Validate and persist wipe method policy to /etc/wipebench-kiosk/ (or /var/lib/dockwipe/ in Live mode)."""
+    if overwrite_method not in OVERWRITE_METHODS:
+        raise RuntimeError(f"Unsupported overwrite method: {overwrite_method}")
+    if verify_mode not in ("last", "all", "off"):
+        raise RuntimeError(f"Unsupported verify mode: {verify_mode}")
+    payload = {
+        "firmware_purge_first": bool(firmware_purge_first),
+        "overwrite_method": overwrite_method,
+        "verify_mode": verify_mode,
+    }
+    saved_to = None
+    for p in POLICY_PATHS:
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            tmp = p + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp, p)
+            saved_to = p
+            break
+        except OSError:
+            continue
+    if not saved_to:
+        raise RuntimeError("Could not persist wipe-policy.json")
+    out = load_wipe_policy()
+    out["saved_to"] = saved_to
+    return out
 
 COLS = [
     "timestamp_utc", "host_vendor", "host_model", "host_serial", "device",
@@ -377,13 +501,21 @@ def _diskstats_sectors(dev):
     return 0, 0
 
 
-def _run_overwrite(dev, serial, size_bytes, progress=None):
-    """Run nwipe NIST 800-88 Clear (1-pass zeroes + full read-back verify) on exact /dev/sdX path."""
+def _run_overwrite(dev, serial, size_bytes, progress=None, policy=None):
+    """Run nwipe using configured overwrite method + verify mode on exact block device path."""
     global _ACTIVE_PROC, _CANCEL_REQUESTED
     import shutil
     nwipe_bin = shutil.which("nwipe")
     if not nwipe_bin:
         return False, "nwipe not installed"
+    pol = policy or load_wipe_policy()
+    mkey = pol.get("overwrite_method", "zero")
+    meta = OVERWRITE_METHODS.get(mkey, OVERWRITE_METHODS["zero"])
+    vmode = pol.get("verify_mode", "last")
+    if vmode not in ("last", "all", "off"):
+        vmode = "last"
+    label = f"{meta['label']} ({'verify ' + vmode if vmode != 'off' else 'no verify'})"
+
     _CANCEL_REQUESTED = False
     os.makedirs(CERT_DIR, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
@@ -391,19 +523,21 @@ def _run_overwrite(dev, serial, size_bytes, progress=None):
     log_file = os.path.join(CERT_DIR, f"nwipe-{safe_sn}-{stamp}.log")
 
     r0, w0 = _diskstats_sectors(dev)
-    total_sec = max(1, size_bytes // 512)
+    passes = max(1, int(meta.get("passes", 1)))
+    total_write_sec = max(1, (size_bytes // 512) * passes)
+    total_verify_sec = max(1, (size_bytes // 512) * (passes if vmode == "all" else (1 if vmode == "last" else 0)))
     cmd = [
         nwipe_bin,
         "--autonuke",
         "--nogui",
-        "--method=zero",
-        "--verify=last",
+        f"--method={meta['nwipe_arg']}",
+        f"--verify={vmode}",
         "--noblank",
         f"--logfile={log_file}",
         dev,
     ]
     if progress:
-        progress("NIST 800-88 Overwrite (zero + verify)", "starting pass 1 (writing zeroes)…", 2)
+        progress(label, f"starting {meta['short']} ({passes} pass{'es' if passes > 1 else ''})…", 2)
 
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     _ACTIVE_PROC = p
@@ -418,17 +552,17 @@ def _run_overwrite(dev, serial, size_bytes, progress=None):
             dw = max(0, w1 - w0)
             dr = max(0, r1 - r0)
             elapsed = max(1.0, time.time() - t_start)
-            if dw < total_sec * 0.98:
-                wpct = min(100, int(100 * dw / total_sec))
-                pct = max(2, int(wpct * 0.5))
+            if vmode == "off" or dw < total_write_sec * 0.98:
+                wpct = min(100, int(100 * dw / total_write_sec))
+                pct = max(2, int(wpct * (0.96 if vmode == "off" else 0.70)))
                 mbps = round((dw * 512) / (1024 * 1024) / elapsed, 1)
                 if progress:
-                    progress("NIST 800-88 Overwrite (zero + verify)", f"writing zeroes: {wpct}% ({mbps} MB/s)…", pct)
+                    progress(label, f"writing ({meta['short']}): {wpct}% ({mbps} MB/s)…", pct)
             else:
-                vpct = min(100, int(100 * dr / total_sec))
-                pct = min(98, 50 + int(vpct * 0.48))
+                vpct = min(100, int(100 * dr / total_verify_sec))
+                pct = min(98, 70 + int(vpct * 0.28))
                 if progress:
-                    progress("NIST 800-88 Overwrite (zero + verify)", f"verifying zeroes: {vpct}%…", pct)
+                    progress(label, f"verifying ({vmode}): {vpct}%…", pct)
     finally:
         _ACTIVE_PROC = None
 
@@ -593,11 +727,14 @@ def cmd_wipe(yes, note="", expect_serial=None, progress=None, force_killdisk=Fal
             raise RuntimeError("aborted, nothing erased")
 
     t0 = time.time()
+    pol = load_wipe_policy()
+    use_firmware = pol["firmware_purge_first"] and (not force_killdisk)
     technique, method, result, standard = "none", "-", "FAILED(no erase succeeded)", "-"
     purged = False
+    expect_zero = True
 
     # Phase 1: NVMe firmware Purge (Sanitize block -> Sanitize crypto -> Format NVM)
-    if ident.get("nvme_passthrough") and not force_killdisk:
+    if ident.get("nvme_passthrough") and use_firmware:
         plan = []
         if ident["sanicap"] & 2:
             plan.append(("NVMe Sanitize (block erase)", "sanitize", 2))
@@ -647,7 +784,7 @@ def cmd_wipe(yes, note="", expect_serial=None, progress=None, force_killdisk=Fal
             print("  %s failed: %s" % (name, why))
 
     # Phase 2: SATA firmware Purge via JMicron SAT (ATA Sanitize only — JMicron USB drops ATA Security Erase)
-    if (not purged) and (not ident.get("nvme_passthrough")) and (not force_killdisk):
+    if (not purged) and (not ident.get("nvme_passthrough")) and use_firmware:
         sata_plan = []
         if ident.get("sata_sanitize_block"):
             sata_plan.append(("ATA Sanitize (block erase)", "san_block"))
@@ -687,15 +824,19 @@ def cmd_wipe(yes, note="", expect_serial=None, progress=None, force_killdisk=Fal
                 print(f"  {name} failed: {why}")
                 result = f"FAILED({why})"
 
-    # Phase 3: Automatic NIST 800-88 Clear overwrite fallback (nwipe zero + full read-back verify)
+    # Phase 3: Overwrite fallback (or primary when firmware_purge_first is disabled)
     if not purged:
         _verify_still_same_drive(dev, ident["serial"])
-        print("  Falling back to NIST 800-88 Overwrite (nwipe zero + verify) on %s ..." % dev)
-        ow_ok, ow_why = _run_overwrite(dev, ident["serial"], size, progress=progress)
-        technique = "NIST 800-88 Overwrite (nwipe zero + verify)"
-        method = "zero+verify"
+        mkey = pol["overwrite_method"]
+        meta = OVERWRITE_METHODS[mkey]
+        vmode = pol["verify_mode"]
+        expect_zero = bool(meta["expect_zero"])
+        print("  Running overwrite (%s, verify=%s) on %s ..." % (meta["label"], vmode, dev))
+        ow_ok, ow_why = _run_overwrite(dev, ident["serial"], size, progress=progress, policy=pol)
+        technique = f"Overwrite ({meta['label']}, verify={vmode})"
+        method = f"{meta['nwipe_arg']}+verify:{vmode}"
         if ow_ok:
-            result, standard = "success", "NIST 800-88 Clear"
+            result, standard = "success", meta["standard"]
         elif ow_why == "CANCELLED":
             result, standard = "CANCELLED(by operator)", "-"
         else:
@@ -703,9 +844,9 @@ def cmd_wipe(yes, note="", expect_serial=None, progress=None, force_killdisk=Fal
 
     time.sleep(2)
     if progress:
-        progress(technique, "verifying zero readback (65x 1 MB)…", 95)
+        progress(technique, "verifying readback (65x 1 MB)…", 95)
     after = j.sample(dev, 64) if result.startswith("success") else {"nonzero": "", "read_errors": ""}
-    if result == "success" and (after["nonzero"] or after["read_errors"]):
+    if result == "success" and (after["read_errors"] or (expect_zero and after["nonzero"])):
         if "crypto" in technique.lower() and not after["read_errors"]:
             result = "success(readback not zero after crypto erase)"
         else:
