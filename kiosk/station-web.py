@@ -1968,12 +1968,12 @@ async function pollJob(){
         } else if (j.kind === 'pcwipe' && !j.running && j.status === 'done') {
           pcAct.innerHTML = `<div class="alert ok" style="margin-bottom:10px"><b>DONE — SAFE TO POWER OFF OR REBOOT</b></div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-              <button type="button" class="btn primary big" onclick="powerAction('shutdown')">Shut Down PC</button>
+              <button type="button" class="btn primary big" onclick="powerAction('poweroff')">Shut Down PC</button>
               <button type="button" class="btn big" onclick="powerAction('reboot')">Reboot PC</button>
             </div>`;
         } else if (j.kind === 'pcwipe' && !j.running && j.status === 'error') {
           pcAct.innerHTML = `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-              <button type="button" class="btn big" onclick="powerAction('shutdown')">Shut Down PC</button>
+              <button type="button" class="btn big" onclick="powerAction('poweroff')">Shut Down PC</button>
               <button type="button" class="btn big" onclick="powerAction('reboot')">Reboot PC</button>
             </div>`;
         } else {
@@ -2462,8 +2462,8 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/system/reboot":
                 threading.Timer(1.0, lambda: subprocess.run(["systemctl", "reboot"])).start()
                 return self._json(200, {"ok": True})
-            if p == "/api/system/poweroff":
-                threading.Timer(1.0, lambda: subprocess.run(["systemctl", "poweroff"])).start()
+            if p in ("/api/system/poweroff", "/api/system/shutdown"):
+                threading.Timer(1.0, lambda: (subprocess.run(["sync"], check=False), subprocess.run(["systemctl", "poweroff"]))).start()
                 return self._json(200, {"ok": True})
             return self._json(404, {"error": "Not found"})
         except Exception as e:
