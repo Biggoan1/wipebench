@@ -18,7 +18,7 @@ Zero-WinPE single-boot automation for Dell, Surface, Panasonic, and generic UEFI
        - Stages matched model drivers into C:\\Windows\\Setup\\Drivers\\ + Unattend.xml specialize pnputil.
        - Generates UEFI BCD system store + registers UEFI NVRAM boot entry.
 """
-import csv, fnmatch, json, os, re, shutil, subprocess, time
+import csv, fcntl, fnmatch, json, os, re, shutil, struct, subprocess, time
 
 import dockwipe as dw
 import jmnvme as jm
@@ -418,8 +418,148 @@ def _poll_nvme_sanitize(dev, label, d_name, log, prog_cb, max_polls=900):
     return False, "timeout waiting for NVMe sanitize completion"
 
 
+NVME_IOCTL_IO_CMD = 0xC0484E43
+
+
+def _nvme_ctrl_and_nsid(dev):
+    """Split /dev/nvme0n1 -> ('/dev/nvme0', 1)."""
+    m = re.match(r"^(/dev/nvme\d+)n(\d+)$", dev or "")
+    if m:
+        return m.group(1), int(m.group(2))
+    return dev, 1
+
+
+def _nvme_ata_frozen(dev):
+    """Check NVMe ATA Security Freeze Lock via Security Receive protocol 0xEF.
+
+    Returns (is_frozen: bool, status_byte_hex: str).
+    On Panasonic CF-33/Toughbook BIOS, byte 9 is 0x29 (bit 3 = 0x08 = Frozen).
+    """
+    if not shutil.which("nvme"):
+        return False, ""
+    ctrl, _ = _nvme_ctrl_and_nsid(dev)
+    try:
+        r = subprocess.run(
+            ["nvme", "security-recv", ctrl, "--secp=0xef", "--spsp=0", "--size=16", "--al=16"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if r.returncode != 0:
+            return False, ""
+        for line in (r.stdout or "").splitlines():
+            m = re.match(r"^\s*0000:\s+((?:[0-9a-fA-F]{2}\s+){10,})", line)
+            if m:
+                b = m.group(1).split()
+                if len(b) >= 10:
+                    val = int(b[9], 16)
+                    return bool(val & 0x08), f"0x{val:02x}"
+    except Exception:
+        pass
+    return False, ""
+
+
+def _nvme_write_zeroes_caps(dev):
+    """Return (supported: bool, lbs: int, nsid: int, dlfeat: int) for NVMe Write Zeroes (opcode 0x08)."""
+    ctrl, nsid = _nvme_ctrl_and_nsid(dev)
+    name = os.path.basename(dev)
+    lbs = 512
+    try:
+        lbs = int(open(f"/sys/block/{name}/queue/logical_block_size").read().strip())
+        if lbs not in (512, 4096):
+            lbs = 512
+    except Exception:
+        lbs = 512
+
+    oncs = 0
+    dlfeat = 0
+    if shutil.which("nvme"):
+        try:
+            out = subprocess.check_output(["nvme", "id-ctrl", ctrl], text=True, stderr=subprocess.DEVNULL, timeout=10)
+            m = re.search(r"^\s*oncs\s*:\s*(0x[0-9a-fA-F]+|\d+)", out, re.M)
+            if m:
+                oncs = int(m.group(1), 0)
+        except Exception:
+            pass
+        try:
+            out = subprocess.check_output(["nvme", "id-ns", dev], text=True, stderr=subprocess.DEVNULL, timeout=10)
+            m = re.search(r"^\s*dlfeat\s*:\s*(0x[0-9a-fA-F]+|\d+)", out, re.M)
+            if m:
+                dlfeat = int(m.group(1), 0)
+        except Exception:
+            pass
+    return bool(oncs & 0x08), lbs, nsid, dlfeat
+
+
+def _run_nvme_write_zeroes(dev, size_bytes, log, prog_cb):
+    """Issue direct NVMe Write Zeroes (opcode 0x08) across 100% of LBAs + NVMe Flush.
+
+    Bypasses BIOS ATA Security Freeze Lock (0x4286) and TCG Block SID while writing
+    explicit zeroes to every LBA (NIST SP 800-88 Rev. 1 Clear) at multi-GB/s speeds.
+    Returns (ok: bool, detail: str).
+    """
+    supported, lbs, nsid, dlfeat = _nvme_write_zeroes_caps(dev)
+    if not supported:
+        return False, "NVMe Write Zeroes (oncs bit 3) not supported"
+
+    total_lbas = size_bytes // lbs
+    if total_lbas <= 0:
+        return False, "invalid namespace size"
+    # NVMe Write Zeroes NLB is 16-bit 0-based (max 65536 LBAs), cap at 32 MiB per ioctl
+    chunk_lbas = min(65536, max(1, (32 * 1024 * 1024) // lbs))
+    d_name = os.path.basename(dev)
+    log(
+        f"  Starting direct NVMe Write Zeroes (opcode 0x08, lbs={lbs}, "
+        f"{total_lbas} LBAs, dlfeat={dlfeat}) on {dev}..."
+    )
+
+    t0 = time.time()
+    last_ui = 0.0
+    slba = 0
+    fd = os.open(dev, os.O_RDWR)
+    try:
+        while slba < total_lbas:
+            if dw._CANCEL_REQUESTED:
+                return False, "CANCELLED"
+            n = min(chunk_lbas, total_lbas - slba)
+            cdw10 = slba & 0xFFFFFFFF
+            cdw11 = (slba >> 32) & 0xFFFFFFFF
+            cdw12 = n - 1  # explicit Write Zeroes (no DEAC hint needed)
+            buf = bytearray(struct.pack(
+                "<BBHIQQQIIIIIIIII",
+                0x08, 0, 0, nsid, 0, 0, 0, 0, 0, cdw10, cdw11, cdw12, 0, 0, 0, 0,
+            ))
+            rc = fcntl.ioctl(fd, NVME_IOCTL_IO_CMD, buf)
+            if rc != 0:
+                return False, f"NVMe Write Zeroes status 0x{rc:x} at LBA {slba}"
+            slba += n
+            now = time.time()
+            if now - last_ui >= 0.5 or slba >= total_lbas:
+                last_ui = now
+                el = max(0.01, now - t0)
+                pct = min(99, int(100 * slba / total_lbas))
+                gbps = (slba * lbs / 1e9) / el
+                prog_cb(f"{d_name}: NVMe Write Zeroes: {pct}% ({gbps:.2f} GB/s)…", pct)
+
+        # NVMe Flush (opcode 0x00) to commit zeroed LBAs to FTL/NAND
+        prog_cb(f"{d_name}: NVMe Flush (committing zeroes)…", 99)
+        fbuf = bytearray(struct.pack(
+            "<BBHIQQQIIIIIIIII",
+            0x00, 0, 0, nsid, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ))
+        rc = fcntl.ioctl(fd, NVME_IOCTL_IO_CMD, fbuf)
+        if rc != 0:
+            return False, f"NVMe Flush status 0x{rc:x}"
+    except OSError as e:
+        return False, f"ioctl error at LBA {slba}: {e}"
+    finally:
+        os.close(fd)
+
+    el = max(0.01, time.time() - t0)
+    gbps = (size_bytes / 1e9) / el
+    return True, f"completed in {el:.1f}s ({gbps:.2f} GB/s)"
+
+
 def _erase_internal_drive(d, prof, log, prog_cb):
-    """NIST SP 800-88 Rev. 1 erase on one internal drive (NVMe Purge -> SATA Purge -> nwipe Clear)."""
+    """NIST SP 800-88 Rev. 1 erase on one internal drive (NVMe Purge -> NVMe Write Zeroes -> nwipe)."""
     dev = d["dev"]
     serial = d["serial"]
     size = d["size_bytes"]
@@ -435,59 +575,96 @@ def _erase_internal_drive(d, prof, log, prog_cb):
     use_firmware = pol["firmware_purge_first"]
     purged = False
     expect_zero = True
+    note_extra = ""
     technique, method, result, standard = "none", "-", "FAILED(no erase succeeded)", "-"
     log(f"  Active Wipe Policy: {'Firmware Purge -> ' if use_firmware else 'Always Overwrite: '}{pol['method_label']} (verify={pol['verify_mode']})")
 
-    # 1. Native NVMe firmware Purge (nvme-cli)
+    # 1. Native NVMe firmware Purge (nvme-cli) — check for BIOS ATA Freeze Lock first
+    nvme_frozen = False
     if use_firmware and d["is_nvme"] and shutil.which("nvme"):
-        for sanact, label in [(2, "NVMe Sanitize (block erase)"), (4, "NVMe Sanitize (crypto erase)")]:
-            prog_cb(f"{d['name']}: {label}…")
-            log(f"  Trying {label} via nvme-cli...")
-            r = subprocess.run(["nvme", "sanitize", dev, f"--sanact={sanact}"], capture_output=True, text=True, timeout=60)
-            why = (r.stderr or r.stdout or "").strip()
-            already_running = (r.returncode != 0) and (
-                "0x401d" in why.lower() or "sanitize in progress" in why.lower()
+        nvme_frozen, freeze_hex = _nvme_ata_frozen(dev)
+        if nvme_frozen:
+            note_extra = f"BIOS ATA Freeze Lock ({freeze_hex})"
+            log(
+                f"  BIOS ATA Security Freeze Lock detected (secp 0xEF status={freeze_hex}) — "
+                "firmware Sanitize/Format refused by SSD; skipping to fast NVMe Write Zeroes / Clear fallback."
             )
-            if r.returncode == 0 or already_running:
-                if already_running:
-                    log("  NVMe Sanitize already in progress (0x401d) — waiting for completion...")
-                ok, poll_msg = _poll_nvme_sanitize(dev, label, d["name"], log, prog_cb)
-                if ok:
-                    chk = jm.sample(dev, 64)
-                    if chk["read_errors"] > 0:
-                        time.sleep(2)
+        else:
+            for sanact, label in [(2, "NVMe Sanitize (block erase)"), (4, "NVMe Sanitize (crypto erase)")]:
+                prog_cb(f"{d['name']}: {label}…", 10)
+                log(f"  Trying {label} via nvme-cli...")
+                r = subprocess.run(["nvme", "sanitize", dev, f"--sanact={sanact}"], capture_output=True, text=True, timeout=60)
+                why = (r.stderr or r.stdout or "").strip()
+                already_running = (r.returncode != 0) and (
+                    "0x401d" in why.lower() or "sanitize in progress" in why.lower()
+                )
+                if r.returncode == 0 or already_running:
+                    if already_running:
+                        log("  NVMe Sanitize already in progress (0x401d) — waiting for completion...")
+                    ok, poll_msg = _poll_nvme_sanitize(dev, label, d["name"], log, lambda s: prog_cb(s, None))
+                    if ok:
                         chk = jm.sample(dev, 64)
-                    if chk["samples_1mb"] > 0 and chk["read_errors"] == 0 and (chk["nonzero"] == 0 or sanact == 4):
-                        purged = True
-                        technique, method, result, standard = label, f"sanact={sanact}", "success", "NIST 800-88 Purge"
-                        log(f"  {label} SUCCEEDED ({chk['nonzero']}/{chk['samples_1mb']} non-zero, {poll_msg}).")
-                        break
-                    log(
-                        f"  {label} finished ({poll_msg}) but verify failed "
-                        f"({chk['nonzero']}/{chk['samples_1mb']} non-zero, {chk['read_errors']} read errors)."
-                    )
+                        if chk["read_errors"] > 0:
+                            time.sleep(2)
+                            chk = jm.sample(dev, 64)
+                        if chk["samples_1mb"] > 0 and chk["read_errors"] == 0 and (chk["nonzero"] == 0 or sanact == 4):
+                            purged = True
+                            technique, method, result, standard = label, f"sanact={sanact}", "success", "NIST 800-88 Purge"
+                            log(f"  {label} SUCCEEDED ({chk['nonzero']}/{chk['samples_1mb']} non-zero, {poll_msg}).")
+                            break
+                        log(
+                            f"  {label} finished ({poll_msg}) but verify failed "
+                            f"({chk['nonzero']}/{chk['samples_1mb']} non-zero, {chk['read_errors']} read errors)."
+                        )
+                    else:
+                        log(f"  {label} did not complete: {poll_msg}")
                 else:
-                    log(f"  {label} did not complete: {poll_msg}")
-            else:
-                log(f"  {label} refused/unsupported: {why[:120]}")
+                    log(f"  {label} refused/unsupported: {why[:120]}")
 
-        if not purged:
-            prog_cb(f"{d['name']}: NVMe Format NVM (SES=1)…")
-            log("  Trying NVMe Format NVM (SES=1)...")
-            r = subprocess.run(["nvme", "format", dev, "-s1", "-f"], capture_output=True, text=True, timeout=300)
-            if r.returncode == 0:
-                chk = jm.sample(dev, 64)
-                if chk["samples_1mb"] > 0 and chk["nonzero"] == 0 and chk["read_errors"] == 0:
-                    purged = True
-                    technique, method, result, standard = "NVMe Format NVM (SES=1)", "format-s1", "success", "NIST 800-88 Clear"
-                    log("  NVMe Format NVM (SES=1) SUCCEEDED (0/65 non-zero).")
+            if not purged:
+                prog_cb(f"{d['name']}: NVMe Format NVM (SES=1)…", 20)
+                log("  Trying NVMe Format NVM (SES=1)...")
+                r = subprocess.run(["nvme", "format", dev, "-s1", "-f"], capture_output=True, text=True, timeout=300)
+                if r.returncode == 0:
+                    chk = jm.sample(dev, 64)
+                    if chk["samples_1mb"] > 0 and chk["nonzero"] == 0 and chk["read_errors"] == 0:
+                        purged = True
+                        technique, method, result, standard = "NVMe Format NVM (SES=1)", "format-s1", "success", "NIST 800-88 Clear"
+                        log("  NVMe Format NVM (SES=1) SUCCEEDED (0/65 non-zero).")
+
+    # 1.5 Fast NVMe Write Zeroes (opcode 0x08 + Flush) — bypasses BIOS ATA Freeze Lock on frozen NVMe drives
+    if use_firmware and (not purged) and d["is_nvme"] and pol["overwrite_method"] == "zero":
+        ok, detail = _run_nvme_write_zeroes(dev, size, log, prog_cb)
+        if ok:
+            chk = jm.sample(dev, 64)
+            if chk["samples_1mb"] > 0 and chk["nonzero"] == 0 and chk["read_errors"] == 0:
+                purged = True
+                technique = "NVMe Write Zeroes (opcode 0x08 + Flush)"
+                method = "nvme-write-zeroes"
+                result = "success"
+                standard = "NIST 800-88 Clear"
+                log(f"  NVMe Write Zeroes SUCCEEDED ({detail}, 0/{chk['samples_1mb']} non-zero).")
+            else:
+                log(
+                    f"  NVMe Write Zeroes finished ({detail}) but verify had "
+                    f"{chk['nonzero']}/{chk['samples_1mb']} non-zero, {chk['read_errors']} read errors — falling back to nwipe."
+                )
+        elif detail == "CANCELLED":
+            purged = True
+            technique = "NVMe Write Zeroes (opcode 0x08)"
+            method = "nvme-write-zeroes"
+            result = "CANCELLED(by operator)"
+            standard = "-"
+            log("  NVMe Write Zeroes cancelled by operator.")
+        else:
+            log(f"  NVMe Write Zeroes skipped/failed ({detail}) — falling back to nwipe.")
 
     # 2. Internal SATA firmware Purge (ATA Sanitize)
     if use_firmware and (not purged) and (not d["is_nvme"]) and shutil.which("hdparm"):
         hd = subprocess.run(["hdparm", "-I", dev], capture_output=True, text=True, timeout=15).stdout or ""
         if "BLOCK_ERASE_EXT" in hd:
-            prog_cb(f"{d['name']}: ATA Sanitize (block erase)…")
-            ok, why = dw._run_sata_sanitize(dev, "block", progress=lambda n, s, p: prog_cb(f"{n}: {s}"))
+            prog_cb(f"{d['name']}: ATA Sanitize (block erase)…", 15)
+            ok, why = dw._run_sata_sanitize(dev, "block", progress=lambda n, s, p: prog_cb(f"{n}: {s}", p))
             if ok:
                 chk = jm.sample(dev, 64)
                 if chk["samples_1mb"] > 0 and chk["nonzero"] == 0 and chk["read_errors"] == 0:
@@ -495,14 +672,14 @@ def _erase_internal_drive(d, prof, log, prog_cb):
                     technique, method, result, standard = "ATA Sanitize (block erase)", "sanitize-block", "success", "NIST 800-88 Purge"
                     log("  ATA Sanitize (block erase) SUCCEEDED (0/65 non-zero).")
 
-    # 3. Overwrite fallback (or primary when firmware_purge_first is disabled)
+    # 3. Overwrite fallback (or primary when firmware_purge_first is disabled / non-zero method selected)
     if not purged:
         mkey = pol["overwrite_method"]
         meta = dw.OVERWRITE_METHODS[mkey]
         vmode = pol["verify_mode"]
         expect_zero = bool(meta["expect_zero"])
         log(f"  Running overwrite ({meta['label']}, verify={vmode}) on {dev}...")
-        ok, why = dw._run_overwrite(dev, serial, size, progress=lambda n, s, p: prog_cb(f"{d['name']} {s}"), policy=pol)
+        ok, why = dw._run_overwrite(dev, serial, size, progress=lambda n, s, p: prog_cb(f"{d['name']} {s}", p), policy=pol)
         technique = f"Overwrite ({meta['label']}, verify={vmode})"
         method = f"{meta['nwipe_arg']}+verify:{vmode}"
         if ok:
@@ -526,7 +703,8 @@ def _erase_internal_drive(d, prof, log, prog_cb):
         "firmware": "", "duration_s": round(time.time() - t0, 1),
         "nonzero_before": before["nonzero"], "nonzero_after": after["nonzero"],
         "read_errors_after": after["read_errors"], "percent_used": "", "power_on_hours": "",
-        "bridge_usb_id": "internal", "note": "WipeBench 2.0",
+        "bridge_usb_id": "internal",
+        "note": f"WipeBench 2.0 ({note_extra})" if note_extra else "WipeBench 2.0",
     }
     dw.append_row(row)
     log(f"Logged {dev} ({serial}) -> {result} ({standard}) in {row['duration_s']}s")
@@ -564,12 +742,21 @@ def run_pc_workflow(mode="auto", auto_reboot=True, log_cb=None, progress_cb=None
 
     # Step 2: Erase every internal drive
     rows = []
+    erase_span = 40 if do_reimage else 85
     for idx, d in enumerate(drives):
         if dw._CANCEL_REQUESTED:
             raise RuntimeError("Wipe cancelled by operator.")
-        base_pct = 10 + int(40 * idx / max(1, len(drives)))
+        base_pct = 10 + int(erase_span * idx / max(1, len(drives)))
+        slot_span = max(1, int(erase_span / max(1, len(drives))))
         prog(base_pct, f"Erasing drive {idx+1}/{len(drives)}: {d['model']} ({d['size_gb']} GB)…")
-        row = _erase_internal_drive(d, prof, log, lambda s, bp=base_pct: prog(bp + 5, s))
+
+        def _drv_prog(step_text, dpct=None, bp=base_pct, sp=slot_span):
+            if dpct is None:
+                prog(bp + min(5, sp), step_text)
+            else:
+                prog(min(98, bp + int(sp * max(0, min(100, dpct)) / 100)), step_text)
+
+        row = _erase_internal_drive(d, prof, log, _drv_prog)
         rows.append(row)
         if row["result"].startswith("CANCELLED") or dw._CANCEL_REQUESTED:
             raise RuntimeError("Wipe cancelled by operator.")
