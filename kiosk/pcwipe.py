@@ -61,7 +61,7 @@ def boot_mode_from_cmdline():
         cmd = ""
     if "wipebench.v2auto" in cmd:
         return "v2auto"
-    if "wipebench.v2wipeonly" in cmd:
+    if "wipebench.v2wipeonly" in cmd or "wipebench.wipeonly" in cmd:
         return "v2wipeonly"
     if "wipebench.kiosk" in cmd:
         return "kiosk"

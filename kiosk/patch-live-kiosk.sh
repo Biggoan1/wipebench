@@ -115,25 +115,29 @@ Comment=Autoscale display then launch WipeBench in upper-left terminal
 X-GNOME-Autostart-enabled=true
 DESK
 
-  # Insert wipebench.v2auto / v2wipeonly / kiosk hook into auto_wipe.sh
+  # Deduplicate & ensure wipebench.v2auto / v2wipeonly / wipeonly / kiosk hook in auto_wipe.sh
   python3 - "$MNT/opt/wipebench/auto_wipe.sh" <<'PY'
-import sys
+import re, sys
 p = sys.argv[1]
 txt = open(p, 'r', encoding='utf-8').read()
-old_check = 'if grep -q "wipebench.kiosk" /proc/cmdline; then'
-new_check = 'if grep -qE "wipebench\\.(kiosk|v2auto|v2wipeonly)" /proc/cmdline; then'
-if old_check in txt:
-    txt = txt.replace(old_check, new_check, 1)
-elif 'wipebench.v2auto' not in txt:
-    hook = '''# WIPEBENCH 2.0 / LIVE KIOSK MODE
-if grep -qE "wipebench\\.(kiosk|v2auto|v2wipeonly)" /proc/cmdline; then
+# Strip any previously duplicated live_kiosk.sh hook blocks
+txt = re.sub(
+    r'(?:# (?:LIVE KIOSK MODE|WIPEBENCH 2\.0 / LIVE KIOSK MODE)[^\n]*\n)?'
+    r'if grep -qE? "wipebench[^"]*" /proc/cmdline; then\n\s*exec /opt/wipebench/live_kiosk\.sh\nfi\n*',
+    '',
+    txt,
+)
+hook = '''# WIPEBENCH 2.0 / LIVE KIOSK MODE
+if grep -qE "wipebench\\.(kiosk|v2auto|v2wipeonly|wipeonly)" /proc/cmdline; then
     exec /opt/wipebench/live_kiosk.sh
 fi
 
 '''
-    marker = '# KIOSK INSTALLER MODE:'
-    assert marker in txt, f'marker missing in {p}'
+marker = '# KIOSK INSTALLER MODE:'
+if marker in txt:
     txt = txt.replace(marker, hook + marker, 1)
+else:
+    txt = txt.replace('set -e\n', 'set -e\n\n' + hook, 1)
 open(p, 'w', encoding='utf-8').write(txt)
 PY
   bash -n "$MNT/opt/wipebench/auto_wipe.sh"
