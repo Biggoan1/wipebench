@@ -546,6 +546,7 @@ def run_pc_workflow(mode="auto", auto_reboot=True, log_cb=None, progress_cb=None
     if not is_usb_booted():
         raise RuntimeError("Safety block: This PC Wipe/Reimage only runs when booted from a WipeBench USB stick!")
 
+    dw._CANCEL_REQUESTED = False
     prof = host_profile()
     drives = list_internal_drives()
     if not drives:
@@ -564,10 +565,14 @@ def run_pc_workflow(mode="auto", auto_reboot=True, log_cb=None, progress_cb=None
     # Step 2: Erase every internal drive
     rows = []
     for idx, d in enumerate(drives):
+        if dw._CANCEL_REQUESTED:
+            raise RuntimeError("Wipe cancelled by operator.")
         base_pct = 10 + int(40 * idx / max(1, len(drives)))
         prog(base_pct, f"Erasing drive {idx+1}/{len(drives)}: {d['model']} ({d['size_gb']} GB)…")
         row = _erase_internal_drive(d, prof, log, lambda s, bp=base_pct: prog(bp + 5, s))
         rows.append(row)
+        if row["result"].startswith("CANCELLED") or dw._CANCEL_REQUESTED:
+            raise RuntimeError("Wipe cancelled by operator.")
         if not row["result"].startswith("success"):
             raise RuntimeError(f"Erase failed on {d['dev']} ({d['serial']}): {row['result']}")
 
