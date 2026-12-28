@@ -791,13 +791,23 @@ def run_pc_workflow(mode="auto", auto_reboot=True, log_cb=None, progress_cb=None
         )
         log("Windows 11 applied + UEFI BCD built + drivers staged for specialize pass!")
         prog(100, f"Wipe + Windows 11 Reimage COMPLETE in {round(time.time() - t0, 1)}s!")
-        if auto_reboot:
-            log("Rebooting straight into Windows 11 OOBE in 5 seconds (remove USB stick if BIOS boots USB first)...")
-            time.sleep(5)
-            subprocess.run(["systemctl", "reboot"], check=False)
     else:
         prog(100, f"WIPE-ONLY COMPLETE ({len(rows)} drive(s) verified clean in {round(time.time() - t0, 1)}s)")
         log("=== WIPE-ONLY COMPLETE — SAFE TO POWER OFF ===")
+
+    subprocess.run(["sync"], check=False)
+    if auto_reboot:
+        log("Auto mode complete — shutting down in 5 seconds (press Cancel/Esc to stay on screen)...")
+        for sec in range(5, 0, -1):
+            if dw._CANCEL_REQUESTED:
+                log("Auto-shutdown cancelled by operator.")
+                break
+            prog(100, f"Complete — shutting down in {sec}s (Cancel/Esc to abort)…")
+            time.sleep(1)
+        else:
+            subprocess.run(["sync"], check=False)
+            log("Powering off now...")
+            subprocess.run(["systemctl", "poweroff"], check=False)
 
     return {
         "host": prof,
