@@ -598,6 +598,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       <div id="j-title-p" style="font-weight:700">Ready.</div>
       <div class="prog"><div id="j-bar-p" style="width:0%"></div></div>
       <div id="j-step-p" style="color:var(--muted);font-size:14px"></div>
+      <div id="pc-job-actions" style="margin-top:12px"></div>
       <pre class="log" id="j-log-p"></pre>
     </div>
   </section>
@@ -1250,6 +1251,12 @@ document.addEventListener('keydown', e => {
   if(e.key === 'Escape' && pcCountdownTimer){
     e.preventDefault();
     cancelPcCountdown();
+    return;
+  }
+  const pcTab = document.getElementById('tab-pc');
+  if(e.key === 'Escape' && pcTab && pcTab.classList.contains('active') && lastJobRunning && lastJobKind === 'pcwipe'){
+    e.preventDefault();
+    cancelPcWipe();
     return;
   }
   const dockTab = document.getElementById('tab-dock');
@@ -1935,6 +1942,8 @@ async function gitUpdateKiosk(){
 
 // --- JOBS & SYSTEM ---
 let lastJobRunning = false;
+let lastJobKind = '';
+let lastPcActionKey = '';
 async function pollJob(){
   try {
     const j = await api('/api/job');
@@ -1948,6 +1957,29 @@ async function pollJob(){
       const lg = document.getElementById('j-log-'+suf);
       lg.textContent = (j.logs||[]).join('\n');
       lg.scrollTop = lg.scrollHeight;
+    }
+    const pcAct = document.getElementById('pc-job-actions');
+    if (pcAct) {
+      const akey = `${j.kind||''}|${j.running?'1':'0'}|${j.status||''}`;
+      if (akey !== lastPcActionKey) {
+        lastPcActionKey = akey;
+        if (j.kind === 'pcwipe' && j.running) {
+          pcAct.innerHTML = `<button type="button" class="btn danger big" style="width:100%" onclick="cancelPcWipe(this)">Cancel Wipe [Esc]</button>`;
+        } else if (j.kind === 'pcwipe' && !j.running && j.status === 'done') {
+          pcAct.innerHTML = `<div class="alert ok" style="margin-bottom:10px"><b>DONE — SAFE TO POWER OFF OR REBOOT</b></div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+              <button type="button" class="btn primary big" onclick="powerAction('shutdown')">Shut Down PC</button>
+              <button type="button" class="btn big" onclick="powerAction('reboot')">Reboot PC</button>
+            </div>`;
+        } else if (j.kind === 'pcwipe' && !j.running && j.status === 'error') {
+          pcAct.innerHTML = `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+              <button type="button" class="btn big" onclick="powerAction('shutdown')">Shut Down PC</button>
+              <button type="button" class="btn big" onclick="powerAction('reboot')">Reboot PC</button>
+            </div>`;
+        } else {
+          pcAct.innerHTML = '';
+        }
+      }
     }
     document.getElementById('btn-build').disabled = j.running;
     document.getElementById('btn-sync').disabled = j.running;
@@ -1963,6 +1995,7 @@ async function pollJob(){
       }
     }
     lastJobRunning = !!j.running;
+    lastJobKind = j.kind || '';
   } catch(e){}
 }
 async function loadSys(){
@@ -2100,6 +2133,14 @@ async function startPcRun(mode, autoReboot){
     await api('/api/pc/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({mode, auto_reboot: !!autoReboot})});
     pollJob();
   } catch(e){ alert('Start failed: ' + e.message); }
+}
+
+async function cancelPcWipe(btn){
+  if (btn) { btn.disabled = true; btn.textContent = 'Cancelling wipe…'; }
+  try {
+    await api('/api/pc/cancel', {method:'POST'});
+    pollJob();
+  } catch(e){ alert('Cancel failed: ' + e.message); }
 }
 
 pollDock(); loadLog(); loadSys(); pollJob(); loadPcInfo(true);
@@ -2243,6 +2284,10 @@ class Handler(BaseHTTPRequestHandler):
                         log_cb=_job_log, progress_cb=_job_prog,
                     ),
                 )
+                return self._json(200, {"ok": True})
+            if p == "/api/pc/cancel":
+                _job_log("Cancel requested by operator...")
+                dw.cancel_wipe()
                 return self._json(200, {"ok": True})
             if p == "/api/build/verify-custom":
                 return self._json(200, sb.verify_custom_passphrase(body.get("passphrase", "")))
