@@ -20,6 +20,7 @@ IS_WINDOWS = (os.name == "nt")
 _DEFAULT_IMG_ROOT = r"C:\WipeBenchImages" if IS_WINDOWS else "/srv/wipebench/images"
 IMAGE_ROOT = os.environ.get("WIPEBENCH_IMAGES", _DEFAULT_IMG_ROOT)
 PAYLOAD_DIR = os.path.join(IMAGE_ROOT, "payload")
+CUSTOM_DIR = os.path.join(PAYLOAD_DIR, "CustomPayloads")
 DEFAULT_ENC_PATH = os.path.join(PAYLOAD_DIR, "CustomPayload.tar.gz.enc")
 ARCHIVE_FOLDER = "CustomJohn"
 
@@ -32,7 +33,31 @@ WINGET_CATALOG = [
     {"id": "Microsoft.PowerToys", "label": "PowerToys"},
     {"id": "Microsoft.WindowsTerminal", "label": "Windows Terminal"},
     {"id": "Notepad++.Notepad++", "label": "Notepad++"},
+    {"id": "Tailscale.Tailscale", "label": "Tailscale"},
+    {"id": "AdamGell.CMTraceOpen", "label": "CMTrace Open"},
 ]
+
+
+def slugify_payload_name(name):
+    s = re.sub(r"[^a-z0-9\-_]+", "-", _ascii(name).strip().lower()).strip("-_")
+    if not s or s in ("default", "custompayload", "customjohn"):
+        return "default"
+    return s[:48]
+
+
+def payload_path_for_id(payload_id, pay_dir=PAYLOAD_DIR):
+    slug = slugify_payload_name(payload_id)
+    if slug == "default":
+        return os.path.join(pay_dir, "CustomPayload.tar.gz.enc"), "default"
+    return os.path.join(pay_dir, "CustomPayloads", f"{slug}.tar.gz.enc"), slug
+
+
+def delete_custom_payload(payload_id, pay_dir=PAYLOAD_DIR):
+    kind, path = sb._find_custom_payload(pay_dir, payload_id=payload_id)
+    if kind != "encrypted" or not os.path.isfile(path):
+        raise RuntimeError(f"Encrypted payload '{payload_id}' not found.")
+    os.remove(path)
+    return {"ok": True, "deleted": payload_id}
 
 
 def _ascii(s):
@@ -161,10 +186,12 @@ def _clean_win_key(k):
     return s[:29]
 
 
-def _build_install_apps_ps1(winget_ids, ssh_pubkey, custom_ps, product_keys=None):
+def _build_install_apps_ps1(winget_ids, ssh_pubkey, custom_ps, product_keys=None, install_openssh=False):
     ids = [re.sub(r"[^A-Za-z0-9.\-+_]", "", _ascii(x)) for x in (winget_ids or []) if x]
-    ids = [x for x in ids if x]
-    pub = _ascii(ssh_pubkey).strip()
+    ids = list(dict.fromkeys([x for x in ids if x]))
+    pub_lines = [ln.strip() for ln in _ascii(ssh_pubkey).replace("\r\n", "\n").splitlines() if ln.strip()]
+    pub = "\r\n".join(pub_lines)
+    do_ssh = bool(install_openssh) or bool(pub_lines)
     cps = _ascii(custom_ps).strip()
     pkeys = {k: _clean_win_key(v) for k, v in (product_keys or {}).items() if _clean_win_key(v)}
     lines = [
@@ -223,20 +250,50 @@ def _build_install_apps_ps1(winget_ids, ssh_pubkey, custom_ps, product_keys=None
             "  Log 'winget not available yet; skipping winget installs.'",
             "}",
         ]
-    if pub:
+    if do_ssh:
         lines += [
-            "# Configure OpenSSH Server + authorized key",
-            "Log 'Configuring OpenSSH Server + authorized key...'",
-            "$PubKey = " + _ps_sq(pub),
+            "# Install & configure OpenSSH Server (Win32-OpenSSH GitHub release, FoD fallback) + fleet SSH key(s)",
+            "Log 'Configuring OpenSSH Server (sshd)...'",
             "try {",
-            "  Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction SilentlyContinue | Out-Null",
+            "  $SshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue",
+            "  if (-not $SshdSvc) {",
+            "    try {",
+            "      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
+            "      $Rel = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -TimeoutSec 20",
+            "      $Asset = $Rel.assets | Where-Object { $_.name -eq 'OpenSSH-Win64.zip' } | Select-Object -First 1",
+            "      $ZipUrl = if ($Asset) { $Asset.browser_download_url } else { 'https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip' }",
+            "      $TmpZip = 'C:\\Windows\\Temp\\OpenSSH-Win64.zip'",
+            "      $TmpDir = 'C:\\Windows\\Temp\\OpenSSH-Extract'",
+            "      Invoke-WebRequest -Uri $ZipUrl -OutFile $TmpZip -UseBasicParsing -TimeoutSec 60",
+            "      if (Test-Path $TmpDir) { Remove-Item $TmpDir -Recurse -Force }",
+            "      Expand-Archive -Path $TmpZip -DestinationPath $TmpDir -Force",
+            "      $Inner = Get-ChildItem $TmpDir -Directory | Select-Object -First 1",
+            "      $SshDst = 'C:\\Program Files\\OpenSSH'",
+            "      New-Item -ItemType Directory -Force -Path $SshDst | Out-Null",
+            "      Copy-Item -Path (Join-Path $Inner.FullName '*') -Destination $SshDst -Recurse -Force",
+            "      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $SshDst 'install-sshd.ps1') | Out-Null",
+            "      Remove-Item $TmpZip, $TmpDir -Recurse -Force -ErrorAction SilentlyContinue",
+            "      Log 'Installed Win32-OpenSSH from GitHub.'",
+            "    } catch {",
+            "      Log ('Win32-OpenSSH GitHub install failed, trying Windows FoD: ' + $_.Exception.Message)",
+            "      Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction SilentlyContinue | Out-Null",
+            "    }",
+            "  }",
             "  Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue",
             "  Start-Service -Name sshd -ErrorAction SilentlyContinue",
-            "  New-NetFirewallRule -Name 'WipeBench-OpenSSH-In' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -ErrorAction SilentlyContinue | Out-Null",
-            "  $KeyPath = 'C:\\ProgramData\\ssh\\administrators_authorized_keys'",
-            "  New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\ssh' | Out-Null",
-            "  [IO.File]::WriteAllText($KeyPath, $PubKey + \"`r`n\", [Text.UTF8Encoding]::new($false))",
-            "  & icacls $KeyPath /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null",
+            "  New-ItemProperty -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Name DefaultShell -Value 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -PropertyType String -Force -ErrorAction SilentlyContinue | Out-Null",
+            "  New-NetFirewallRule -Name 'WipeBench-OpenSSH-In' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any -ErrorAction SilentlyContinue | Out-Null",
+        ]
+        if pub_lines:
+            lines += [
+                "  $PubKey = " + _ps_sq(pub),
+                "  $KeyPath = 'C:\\ProgramData\\ssh\\administrators_authorized_keys'",
+                "  New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\ssh' | Out-Null",
+                "  [IO.File]::WriteAllText($KeyPath, $PubKey + \"`r`n\", [Text.UTF8Encoding]::new($false))",
+                "  & icacls $KeyPath /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null",
+                f"  Log 'Installed {len(pub_lines)} authorized SSH key(s) -> administrators_authorized_keys.'",
+            ]
+        lines += [
             "  Log 'OpenSSH Server configured OK.'",
             "} catch {",
             "  Log ('OpenSSH setup error: ' + $_.Exception.Message)",
@@ -295,6 +352,7 @@ def _build_unattend_xml(cfg):
     has_bootstrap = bool(
         _ascii(cfg.get("script_url")).strip()
         or cfg.get("winget_apps")
+        or bool(cfg.get("install_openssh"))
         or _ascii(cfg.get("ssh_pubkey")).strip()
         or _ascii(cfg.get("custom_ps")).strip()
         or _ascii(cfg.get("wifi_ssid")).strip()
@@ -385,16 +443,25 @@ def _build_unattend_xml(cfg):
     )
 
 
-def build_encrypted_payload(cfg, passphrase, out_path=DEFAULT_ENC_PATH, delete_plaintext=False):
+def build_encrypted_payload(cfg, passphrase, payload_name="", out_path=None, delete_plaintext=False, pay_dir=PAYLOAD_DIR):
     """Build custom provisioning payload in a temp dir, AES-256 encrypt to out_path, verify, and wipe temp dir."""
     pw = passphrase or ""
     if len(pw) < 4:
         raise RuntimeError("Passphrase must be at least 4 characters.")
 
+    pname = _ascii(payload_name or cfg.get("payload_name") or "default").strip() or "default"
+    if not out_path:
+        out_path, slug = payload_path_for_id(pname, pay_dir=pay_dir)
+    else:
+        slug = slugify_payload_name(pname)
+
     wifi_ssid = _ascii(cfg.get("wifi_ssid") or "").strip()
     wifi_pass = _ascii(cfg.get("wifi_pass") or "")
     script_url = _ascii(cfg.get("script_url") or "").strip()
-    winget_apps = [str(x) for x in (cfg.get("winget_apps") or []) if x]
+    extra_raw = _ascii(cfg.get("extra_winget_apps") or "")
+    extra_apps = [x.strip() for x in re.split(r"[\s,;]+", extra_raw) if x.strip()]
+    winget_apps = list(dict.fromkeys([str(x).strip() for x in (cfg.get("winget_apps") or []) if str(x).strip()] + extra_apps))
+    install_openssh = bool(cfg.get("install_openssh", False))
     ssh_pubkey = _ascii(cfg.get("ssh_pubkey") or "").strip()
     custom_ps = _ascii(cfg.get("custom_ps") or "")
     raw_keys = cfg.get("product_keys") or {}
@@ -415,16 +482,20 @@ def build_encrypted_payload(cfg, passphrase, out_path=DEFAULT_ENC_PATH, delete_p
 
         # Save builder config inside encrypted archive so user can unlock & re-edit later
         meta = {
-            "schema": 1,
+            "schema": 2,
+            "payload_id": slug,
+            "payload_name": pname if slug != "default" else "Default Custom Payload",
             "wifi_ssid": wifi_ssid,
             "wifi_pass": wifi_pass,
             "script_url": script_url,
             "winget_apps": winget_apps,
+            "extra_winget_apps": extra_raw.strip(),
             "skip_oobe": bool(cfg.get("skip_oobe", True)),
             "local_user": _ascii(cfg.get("local_user") or "").strip(),
             "local_pass": _ascii(cfg.get("local_pass") or ""),
             "computer_name": _ascii(cfg.get("computer_name") or "").strip(),
             "timezone": _ascii(cfg.get("timezone") or "Eastern Standard Time").strip(),
+            "install_openssh": install_openssh or bool(ssh_pubkey),
             "ssh_pubkey": ssh_pubkey,
             "product_keys": product_keys,
             "custom_ps": custom_ps,
@@ -443,7 +514,10 @@ def build_encrypted_payload(cfg, passphrase, out_path=DEFAULT_ENC_PATH, delete_p
             f.write(_build_bootstrap_ps1(script_url, wifi_ssid))
 
         with open(os.path.join(root, "Install-Apps.ps1"), "w", encoding="ascii") as f:
-            f.write(_build_install_apps_ps1(winget_apps, ssh_pubkey, custom_ps, product_keys=product_keys))
+            f.write(_build_install_apps_ps1(
+                winget_apps, ssh_pubkey, custom_ps,
+                product_keys=product_keys, install_openssh=install_openssh,
+            ))
 
         with open(os.path.join(root, "Stage-Provisioning.ps1"), "w", encoding="ascii") as f:
             f.write(_build_stage_provisioning_ps1())
@@ -499,20 +573,23 @@ def build_encrypted_payload(cfg, passphrase, out_path=DEFAULT_ENC_PATH, delete_p
         if not IS_WINDOWS:
             os.chmod(tmp_enc, 0o600)
         os.replace(tmp_enc, out_path)
-        sb.verify_custom_passphrase(pw, pay_dir=os.path.dirname(out_path))
+        sb.verify_custom_passphrase(pw, pay_dir=pay_dir, payload_id=slug)
 
         if delete_plaintext:
-            plain = os.path.join(os.path.dirname(out_path), ARCHIVE_FOLDER)
+            plain = os.path.join(pay_dir, ARCHIVE_FOLDER)
             if os.path.isdir(plain):
                 shutil.rmtree(plain, ignore_errors=True)
 
         return {
             "ok": True,
+            "payload_id": slug,
+            "payload_name": meta["payload_name"],
             "path": out_path,
             "size_kb": round(os.path.getsize(out_path) / 1024.0, 1),
             "wifi_ssid": wifi_ssid,
             "script_url": script_url,
             "winget_count": len(winget_apps),
+            "install_openssh": meta["install_openssh"],
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -523,10 +600,10 @@ def build_encrypted_payload(cfg, passphrase, out_path=DEFAULT_ENC_PATH, delete_p
                 pass
 
 
-def load_encrypted_payload_meta(passphrase, pay_dir=PAYLOAD_DIR):
+def load_encrypted_payload_meta(passphrase, payload_id="", pay_dir=PAYLOAD_DIR):
     """Decrypt ONLY payload-meta.json in memory so the UI can pre-fill an existing sealed payload."""
-    sb.verify_custom_passphrase(passphrase, pay_dir=pay_dir)
-    kind, path = sb._find_custom_payload(pay_dir)
+    sb.verify_custom_passphrase(passphrase, pay_dir=pay_dir, payload_id=payload_id)
+    kind, path = sb._find_custom_payload(pay_dir, payload_id=payload_id)
     if kind != "encrypted":
         raise RuntimeError("No encrypted custom payload found.")
     openssl = shutil.which("openssl") or ("/usr/bin/openssl" if not IS_WINDOWS else None)
@@ -582,18 +659,19 @@ def load_encrypted_payload_meta(passphrase, pay_dir=PAYLOAD_DIR):
                 pass
 
 
-def export_enc_to_usb(part_dev, pay_dir=PAYLOAD_DIR):
-    """Copy sealed CustomPayload.tar.gz.enc onto a removable USB drive cleanly."""
-    kind, src = sb._find_custom_payload(pay_dir)
+def export_enc_to_usb(part_dev, payload_id="", pay_dir=PAYLOAD_DIR):
+    """Copy sealed custom payload .enc onto a removable USB drive cleanly."""
+    kind, src = sb._find_custom_payload(pay_dir, payload_id=payload_id)
     if kind != "encrypted":
         raise RuntimeError("No encrypted custom payload found on this Kiosk to export.")
+    enc_fname = os.path.basename(src)
     targets = {t["path"]: t for t in ue.list_usb_targets()}
     if part_dev not in targets:
         raise RuntimeError(f"USB partition {part_dev} not found or not eligible.")
     if IS_WINDOWS:
-        dst = os.path.join(targets[part_dev]["mountpoint"], "CustomPayload.tar.gz.enc")
+        dst = os.path.join(targets[part_dev]["mountpoint"], enc_fname)
         shutil.copy2(src, dst)
-        return {"ok": True, "dest": dst, "size_mb": round(os.path.getsize(src) / (1024 * 1024), 2)}
+        return {"ok": True, "dest": dst, "filename": enc_fname, "size_mb": round(os.path.getsize(src) / (1024 * 1024), 2)}
     mnt = tempfile.mkdtemp(prefix="wb-enc-exp-")
     try:
         fstype = (targets[part_dev].get("fstype") or "").lower()
@@ -601,10 +679,10 @@ def export_enc_to_usb(part_dev, pay_dir=PAYLOAD_DIR):
             subprocess.run(["mount", "-t", "ntfs-3g", part_dev, mnt], check=True)
         else:
             subprocess.run(["mount", part_dev, mnt], check=True)
-        dst = os.path.join(mnt, "CustomPayload.tar.gz.enc")
+        dst = os.path.join(mnt, enc_fname)
         shutil.copy2(src, dst)
         subprocess.run(["sync"], check=False)
-        return {"ok": True, "dest": dst, "size_mb": round(os.path.getsize(src) / (1024 * 1024), 2)}
+        return {"ok": True, "dest": dst, "filename": enc_fname, "size_mb": round(os.path.getsize(src) / (1024 * 1024), 2)}
     finally:
         subprocess.run(["umount", mnt], check=False)
         shutil.rmtree(mnt, ignore_errors=True)

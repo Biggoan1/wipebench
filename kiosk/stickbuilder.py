@@ -547,24 +547,75 @@ def list_disks(job_running=False, force_smart=False):
     return disks
 
 
-def _find_custom_payload(pay_dir=None):
-    """Locate optional custom payload: prefer AES-256 encrypted archive over plaintext directory."""
+def list_custom_payloads(pay_dir=None):
+    """Return all available custom payloads (root legacy + named payload/CustomPayloads/*.tar.gz.enc)."""
     pay = pay_dir or os.path.join(IMAGE_ROOT, "payload")
+    out = []
+    has_root_enc = False
     for enc_name in ("CustomPayload.tar.gz.enc", "CustomJohn.tar.gz.enc"):
         ep = os.path.join(pay, enc_name)
         if os.path.isfile(ep):
-            return "encrypted", ep
+            has_root_enc = True
+            out.append({
+                "id": "default",
+                "name": "Default Custom Payload",
+                "filename": enc_name,
+                "path": ep,
+                "encrypted": True,
+                "size_kb": round(os.path.getsize(ep) / 1024.0, 1),
+            })
+            break
+    cdir = os.path.join(pay, "CustomPayloads")
+    if os.path.isdir(cdir):
+        for fn in sorted(os.listdir(cdir), key=str.lower):
+            if not fn.endswith(".tar.gz.enc"):
+                continue
+            ep = os.path.join(cdir, fn)
+            if not os.path.isfile(ep):
+                continue
+            slug = fn[:-len(".tar.gz.enc")]
+            label = slug.replace("-", " ").replace("_", " ").strip().title() or slug
+            out.append({
+                "id": slug,
+                "name": label,
+                "filename": fn,
+                "path": ep,
+                "encrypted": True,
+                "size_kb": round(os.path.getsize(ep) / 1024.0, 1),
+            })
     plain = os.path.join(pay, "CustomJohn")
-    if os.path.isdir(plain):
-        return "plaintext", plain
-    return "none", ""
+    if (not has_root_enc) and os.path.isdir(plain):
+        out.append({
+            "id": "plaintext",
+            "name": "CustomJohn (plaintext)",
+            "filename": "CustomJohn/",
+            "path": plain,
+            "encrypted": False,
+            "size_kb": 0,
+        })
+    return out
 
 
-def verify_custom_passphrase(passphrase, pay_dir=None):
+def _find_custom_payload(pay_dir=None, payload_id=""):
+    """Locate a specific (or default) custom payload: returns ('encrypted'|'plaintext'|'none', path)."""
+    items = list_custom_payloads(pay_dir)
+    if not items:
+        return "none", ""
+    pid = (payload_id or "").strip().lower()
+    if pid:
+        for it in items:
+            if it["id"].lower() == pid or it["filename"].lower() == pid:
+                return ("encrypted" if it["encrypted"] else "plaintext"), it["path"]
+        return "none", ""
+    first = items[0]
+    return ("encrypted" if first["encrypted"] else "plaintext"), first["path"]
+
+
+def verify_custom_passphrase(passphrase, pay_dir=None, payload_id=""):
     """Verify passphrase against encrypted custom payload in ~30ms without writing plaintext to disk."""
-    kind, path = _find_custom_payload(pay_dir)
+    kind, path = _find_custom_payload(pay_dir, payload_id=payload_id)
     if kind == "none":
-        raise RuntimeError("No custom payload found on this Kiosk.")
+        raise RuntimeError(f"Custom payload '{payload_id or 'default'}' not found on this Kiosk.")
     if kind == "plaintext":
         return {"ok": True, "encrypted": False, "path": path}
     if not (passphrase or ""):
@@ -630,9 +681,9 @@ def verify_custom_passphrase(passphrase, pay_dir=None):
     return {"ok": True, "encrypted": True, "first_entry": first.decode("utf-8", "replace").strip()}
 
 
-def _stage_custom_payload(pay_dir, dst_root, passphrase="", log_cb=None):
+def _stage_custom_payload(pay_dir, dst_root, passphrase="", payload_id="", log_cb=None):
     """Copy or stream-decrypt optional custom payload directly onto the USB stick's P3 root."""
-    kind, path = _find_custom_payload(pay_dir)
+    kind, path = _find_custom_payload(pay_dir, payload_id=payload_id)
     if kind == "none":
         if log_cb:
             log_cb("No custom payload present on this Kiosk — skipping.")
@@ -643,7 +694,7 @@ def _stage_custom_payload(pay_dir, dst_root, passphrase="", log_cb=None):
         _copy_tree(path, os.path.join(dst_root, "CustomJohn"), log_cb=log_cb)
         return True
     # Encrypted: stream openssl directly into tar on the USB stick (zero plaintext on Kiosk SSD)
-    verify_custom_passphrase(passphrase, pay_dir=pay_dir)
+    verify_custom_passphrase(passphrase, pay_dir=pay_dir, payload_id=payload_id)
     if log_cb:
         log_cb(f"Decrypting {os.path.basename(path)} directly onto USB stick...")
     openssl = shutil.which("openssl") or "/usr/bin/openssl"
@@ -695,6 +746,7 @@ def list_variants():
     has_efi = os.path.isdir(os.path.join(efi_dir, "EFI")) or os.path.isdir(os.path.join(winpe, "EFI"))
     drv = os.path.join(pay, "Drivers")
     gen = os.path.join(drv, ".generic")
+    custom_list = list_custom_payloads(pay)
     cust_kind, _ = _find_custom_payload(pay)
     wim = os.path.join(pay, "sources", "install.wim")
     return {
@@ -706,8 +758,9 @@ def list_variants():
         "install_wim_gb": round(os.path.getsize(wim) / 1e9, 2) if os.path.isfile(wim) else 0,
         "has_drivers": os.path.isdir(drv),
         "has_generic": os.path.isdir(gen),
-        "has_custom": cust_kind != "none",
+        "has_custom": len(custom_list) > 0,
         "custom_encrypted": cust_kind == "encrypted",
+        "custom_payloads": custom_list,
     }
 
 
@@ -933,7 +986,7 @@ def _copy_tree(src, dst, excludes=None, delete=False, log_cb=None, progress_cb=N
 
 
 def build_stick(dev, variant="standard", drivers_mode="full", include_custom=False,
-                custom_passphrase="", skip_payload=False, apply_brand=False, log_cb=None, progress_cb=None):
+                custom_payload="", custom_passphrase="", skip_payload=False, apply_brand=False, log_cb=None, progress_cb=None):
     """Partition, format, flash Linux image, copy pure-GRUB EFI & payload onto a USB stick."""
     t0 = time.time()
     def log(msg):
@@ -942,6 +995,9 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
     def prog(pct, step):
         if progress_cb:
             progress_cb(pct, step)
+
+    use_custom = bool(custom_payload) or bool(include_custom)
+    cp_id = custom_payload or ("default" if include_custom else "")
 
     if IS_WINDOWS:
         dnum = _win_disk_num(dev)
@@ -955,9 +1011,12 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
         if skip_payload:
             args.append("-SkipPayload")
         env_extra = {}
-        if include_custom and not skip_payload:
-            verify_custom_passphrase(custom_passphrase)
+        if use_custom and not skip_payload:
+            verify_custom_passphrase(custom_passphrase, payload_id=cp_id)
+            kind, cpath = _find_custom_payload(payload_id=cp_id)
             args.append("-IncludeCustom")
+            if kind == "encrypted" and cpath:
+                args += ["-CustomPayloadFile", cpath]
             if custom_passphrase:
                 env_extra["WB_CUSTOM_PASS"] = custom_passphrase
         if apply_brand:
@@ -988,8 +1047,8 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
         raise RuntimeError(f"Linux image missing: {linux_img}")
 
     pay_dir_pre = os.path.join(IMAGE_ROOT, mf.get("payload_dir", "payload"))
-    if include_custom and not skip_payload:
-        verify_custom_passphrase(custom_passphrase, pay_dir=pay_dir_pre)
+    if use_custom and not skip_payload:
+        verify_custom_passphrase(custom_passphrase, pay_dir=pay_dir_pre, payload_id=cp_id)
 
     linux_mib = (linux_bytes + 1024 * 1024 - 1) // (1024 * 1024)
     p1_start = 1
@@ -1092,14 +1151,14 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
             else:
                 log("Drivers skipped by request.")
 
-            if include_custom:
-                prog(92, "Staging Custom Payload")
-                _stage_custom_payload(pay_dir, mnt3, passphrase=custom_passphrase, log_cb=log)
+            if use_custom:
+                prog(92, f"Staging Custom Payload ({cp_id})")
+                _stage_custom_payload(pay_dir, mnt3, passphrase=custom_passphrase, payload_id=cp_id, log_cb=log)
 
         if apply_brand:
             _stage_branding(mnt3, apply_brand=True, log_cb=log)
 
-        _write_lock(mnt3, "payload", mf, variant, drivers_mode, skip_payload, include_custom)
+        _write_lock(mnt3, "payload", mf, variant, drivers_mode, skip_payload, use_custom)
         prog(96, "Syncing and unmounting partitions")
         _run(["sync"], check=False)
     finally:
@@ -1194,7 +1253,7 @@ def sync_drivers_to_stick(dev, drivers_mode="full", log_cb=None, progress_cb=Non
 
 
 def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=False, include_kiosk=True,
-                  include_custom=False, custom_passphrase="", force_p2=False, apply_brand=False, log_cb=None, progress_cb=None):
+                  include_custom=False, custom_payload="", custom_passphrase="", force_p2=False, apply_brand=False, log_cb=None, progress_cb=None):
     """Upgrade an existing WipeBench USB stick in-place (P1 EFI/GRUB + P2 Linux + P3 Tools/Kiosk/Drivers) while preserving Evidence/."""
     t0 = time.time()
     def log(msg):
@@ -1203,6 +1262,9 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
     def prog(pct, step):
         if progress_cb:
             progress_cb(pct, step)
+
+    use_custom = bool(custom_payload) or bool(include_custom)
+    cp_id = custom_payload or ("default" if include_custom else "")
 
     if IS_WINDOWS:
         dnum = _win_disk_num(dev)
@@ -1218,9 +1280,12 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
         if force_p2:
             args.append("-ForceLinuxFlash")
         env_extra = {}
-        if include_custom:
-            verify_custom_passphrase(custom_passphrase)
+        if use_custom:
+            verify_custom_passphrase(custom_passphrase, payload_id=cp_id)
+            kind, cpath = _find_custom_payload(payload_id=cp_id)
             args.append("-IncludeCustom")
+            if kind == "encrypted" and cpath:
+                args += ["-CustomPayloadFile", cpath]
             if custom_passphrase:
                 env_extra["WB_CUSTOM_PASS"] = custom_passphrase
         if apply_brand:
@@ -1264,8 +1329,8 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
         raise RuntimeError(f"P2 ({p2}) is {p2_bytes // (1024**2)} MiB, smaller than {linux_bytes // (1024**2)} MiB Linux image. Use BUILD NEW STICK.")
 
     pay_dir_pre = os.path.join(IMAGE_ROOT, mf.get("payload_dir", "payload"))
-    if include_custom:
-        verify_custom_passphrase(custom_passphrase, pay_dir=pay_dir_pre)
+    if use_custom:
+        verify_custom_passphrase(custom_passphrase, pay_dir=pay_dir_pre, payload_id=cp_id)
 
     log(f"=== Upgrading existing WipeBench stick {dev} ({d['model']} {d['size_gb']} GB) ===")
     log(f"Variant={variant}, drivers={drivers_mode}, include_wim={include_wim}, include_kiosk={include_kiosk} (Evidence/ preserved)")
@@ -1377,14 +1442,14 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
                 if os.path.isfile(mp):
                     shutil.copy2(mp, os.path.join(drv_dst, meta))
 
-        if include_custom:
-            prog(94, "Staging Custom Payload")
-            _stage_custom_payload(pay_dir, mnt3, passphrase=custom_passphrase, log_cb=log)
+        if use_custom:
+            prog(94, f"Staging Custom Payload ({cp_id})")
+            _stage_custom_payload(pay_dir, mnt3, passphrase=custom_passphrase, payload_id=cp_id, log_cb=log)
 
         if apply_brand:
             _stage_branding(mnt3, apply_brand=True, log_cb=log)
 
-        _write_lock(mnt3, "payload", mf, variant, drivers_mode, False, include_custom)
+        _write_lock(mnt3, "payload", mf, variant, drivers_mode, False, use_custom)
         prog(96, "Syncing and unmounting")
         _run(["sync"], check=False)
     finally:

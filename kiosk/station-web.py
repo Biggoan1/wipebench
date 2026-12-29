@@ -332,7 +332,7 @@ def git_self_update(force=False):
         return {
             "ok": True,
             "status": "updated",
-            "restarting": not IS_WINDOWS,
+            "restarting": True,
             "repo": url,
             "branch": branch,
             "commit": commit,
@@ -340,10 +340,7 @@ def git_self_update(force=False):
             "previous_version": ver.VERSION_STR,
             "new_version": new_ver,
             "images_patched": images_patched,
-            "message": (
-                f"Updated {ver.VERSION_STR} → {new_ver} ({commit})"
-                + ("" if not IS_WINDOWS else " — relaunch Start-WipeBenchKiosk.ps1 to reload")
-            ),
+            "message": f"Updated {ver.VERSION_STR} → {new_ver} ({commit})",
         }
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -662,8 +659,13 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
               <option value="skip">Skip Drivers (boot + install.wim only)</option>
             </select>
           </div>
+          <div>
+            <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Custom Payload (AES-256)</div>
+            <select id="b-custom-select" style="width:100%">
+              <option value="">None (Standard clean Windows 11)</option>
+            </select>
+          </div>
           <div class="row">
-            <label class="chk" id="lbl-custom" style="display:none"><input type="checkbox" id="b-custom"> <span id="lbl-custom-txt">Include Custom Payload</span></label>
             <label class="chk" id="lbl-brand" style="display:none"><input type="checkbox" id="b-brand"> <span id="lbl-brand-txt">Apply Organization Branding</span></label>
             <label class="chk"><input type="checkbox" id="b-skippay"> Skip Payload (EFI + Linux only)</label>
             <label class="chk"><input type="checkbox" id="b-upgwim"> Update install.wim on Upgrade</label>
@@ -919,12 +921,23 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       <button type="button" class="btn sm" onclick="closeCustomBuilder()">Close</button>
     </h2>
     <div style="color:var(--muted);font-size:13px;margin-bottom:12px">
-      Creates an AES-256 encrypted Windows 11 provisioning bundle (<code>CustomPayload.tar.gz.enc</code>) staged automatically by both WipeBench 2.0 and WinPE when <b>Include Custom Payload</b> is checked. Zero plaintext stays on the Kiosk SSD.
+      Create or edit multiple named AES-256 encrypted Windows 11 provisioning payloads (apps, OpenSSH + fleet SSH keys, Wi-Fi, activation keys, Unattend). Select any payload from the <b>Custom Payload</b> dropdown on Tab 2. Zero plaintext stays on the Kiosk SSD.
     </div>
 
-    <div id="cb-load-row" class="row" style="margin-bottom:12px;padding:8px 10px;background:var(--panel2);border-radius:8px;border:1px solid var(--border);display:none">
-      <span style="font-size:13px;color:var(--muted);flex:1">Encrypted payload already exists — unlock to pre-fill fields:</span>
-      <button type="button" class="btn sm" onclick="loadExistingCustom()">Unlock &amp; Load</button>
+    <div id="cb-load-row" style="margin-bottom:12px;padding:10px;background:var(--panel2);border-radius:8px;border:1px solid var(--border)">
+      <div class="row" style="gap:8px;align-items:center">
+        <span style="font-size:12px;color:var(--muted);font-weight:700">Edit Existing:</span>
+        <select id="cb-edit-select" style="flex:1;min-width:180px" onchange="onCbEditPick()">
+          <option value="">+ Create New Payload</option>
+        </select>
+        <button type="button" class="btn sm primary" id="cb-btn-load" onclick="loadExistingCustom()" disabled>Unlock &amp; Edit</button>
+        <button type="button" class="btn sm danger" id="cb-btn-del" onclick="deleteSelectedCustom()" disabled>Delete</button>
+      </div>
+    </div>
+
+    <div style="margin-bottom:10px">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Payload Name (e.g. Default, Home Lab, Work Fleet)</div>
+      <input type="text" id="cb-name" data-osk="1" placeholder="Default" style="width:100%">
     </div>
 
     <div class="grid2" style="gap:10px;margin-bottom:10px">
@@ -947,7 +960,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
     </div>
 
     <div style="margin-bottom:10px">
-      <div style="font-size:12px;color:var(--muted);margin-bottom:5px">Quick Winget Apps (local fallback / offline list)</div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:5px">Quick Winget Apps (installed automatically on first logon)</div>
       <div id="cb-winget-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:6px">
         <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Google.Chrome"> Google Chrome</label>
         <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="7zip.7zip"> 7-Zip</label>
@@ -957,7 +970,10 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Microsoft.PowerToys"> PowerToys</label>
         <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Microsoft.WindowsTerminal"> Terminal</label>
         <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Notepad++.Notepad++"> Notepad++</label>
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Tailscale.Tailscale"> Tailscale</label>
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="AdamGell.CMTraceOpen"> CMTrace Open</label>
       </div>
+      <input type="text" id="cb-wg-extra" data-osk="1" placeholder="Additional Winget Package IDs (comma-separated, e.g. WireGuard.WireGuard, Mozilla.Firefox)" style="width:100%;margin-top:6px">
     </div>
 
     <div class="grid2" style="gap:10px;margin-bottom:10px">
@@ -992,9 +1008,10 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       <label class="chk" style="padding:6px 10px;font-size:13px"><input type="checkbox" id="cb-skip-oobe" checked> Skip OOBE screens (EULA, privacy, online account)</label>
     </div>
 
-    <div style="margin-bottom:10px">
-      <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Optional OpenSSH Authorized Public Key (installs sshd on reimaged PC)</div>
-      <input type="text" id="cb-ssh-pub" data-osk="1" placeholder="ssh-ed25519 AAAA... user@host" style="width:100%">
+    <div style="margin-bottom:10px;padding:10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border)">
+      <label class="chk" style="padding:4px 6px;font-size:13px;margin-bottom:6px"><input type="checkbox" id="cb-install-ssh"> <b>Install OpenSSH Server</b> (Win32-OpenSSH + TCP 22 firewall + PowerShell default shell)</label>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Fleet / Authorized SSH Public Key(s) — one per line (installed to <code>administrators_authorized_keys</code>)</div>
+      <textarea id="cb-ssh-pub" data-osk="1" rows="2" placeholder="ssh-ed25519 AAAA... fleet@jumpbox" style="width:100%;font-family:monospace;font-size:12px;background:var(--input-bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px"></textarea>
     </div>
 
     <div style="margin-bottom:10px;padding:10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border)">
@@ -1478,8 +1495,11 @@ function scrollToBuildLog(){
 }
 let customEncrypted = false;
 let _cpResolve = null;
+let _cpPayloadId = '';
+let customPayloads = [];
 
-function promptCustomPassphrase(){
+function promptCustomPassphrase(payloadId){
+  _cpPayloadId = payloadId || '';
   return new Promise(resolve => {
     _cpResolve = resolve;
     const modal = document.getElementById('custom-pass-modal');
@@ -1507,7 +1527,7 @@ async function submitCustomPass(){
   okBtn.disabled = true;
   err.innerHTML = '<span class="badge amber">Verifying passphrase…</span>';
   try {
-    await api('/api/build/verify-custom', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({passphrase: pw})});
+    await api('/api/build/verify-custom', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({passphrase: pw, payload_id: _cpPayloadId})});
     document.getElementById('custom-pass-modal').style.display = 'none';
     inp.value = '';
     if (_cpResolve) { const r = _cpResolve; _cpResolve = null; r(pw); }
@@ -1530,11 +1550,46 @@ document.addEventListener('keydown', e => {
   }
 });
 
+function populateCustomPayloadSelects(){
+  const bsel = document.getElementById('b-custom-select');
+  if (bsel) {
+    const prev = bsel.value;
+    bsel.innerHTML = '<option value="">None (Standard clean Windows 11)</option>' +
+      customPayloads.map(p => {
+        const sz = p.size_kb >= 1024 ? (p.size_kb/1024).toFixed(1) + ' MB' : (p.size_kb ? p.size_kb + ' KB' : '');
+        const lock = p.encrypted ? '[AES-256] ' : '';
+        return `<option value="${esc(p.id)}">${lock}${esc(p.name)}${sz ? ' (' + sz + ')' : ''}</option>`;
+      }).join('');
+    if (Array.from(bsel.options).some(o => o.value === prev)) bsel.value = prev;
+  }
+  const esel = document.getElementById('cb-edit-select');
+  if (esel) {
+    const prevE = esel.value;
+    esel.innerHTML = '<option value="">+ Create New Payload</option>' +
+      customPayloads.filter(p => p.encrypted).map(p => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.filename)})</option>`).join('');
+    if (Array.from(esel.options).some(o => o.value === prevE)) esel.value = prevE;
+    onCbEditPick();
+  }
+}
+function onCbEditPick(){
+  const esel = document.getElementById('cb-edit-select');
+  const pid = esel ? esel.value : '';
+  const bl = document.getElementById('cb-btn-load');
+  const bd = document.getElementById('cb-btn-del');
+  if (bl) bl.disabled = !pid;
+  if (bd) bd.disabled = !pid;
+}
 function openCustomBuilder(){
   document.getElementById('cb-msg').innerHTML = '';
   document.getElementById('cb-enc-p1').value = '';
   document.getElementById('cb-enc-p2').value = '';
-  document.getElementById('cb-load-row').style.display = customEncrypted ? 'flex' : 'none';
+  populateCustomPayloadSelects();
+  const bsel = document.getElementById('b-custom-select');
+  const esel = document.getElementById('cb-edit-select');
+  if (bsel && esel && bsel.value && Array.from(esel.options).some(o => o.value === bsel.value)) {
+    esel.value = bsel.value;
+    onCbEditPick();
+  }
   document.getElementById('custom-builder-modal').style.display = 'flex';
   loadCustomUsbList();
 }
@@ -1544,13 +1599,15 @@ function closeCustomBuilder(){
   document.getElementById('cb-enc-p2').value = '';
 }
 async function loadExistingCustom(){
-  const pw = await promptCustomPassphrase();
+  const pid = (document.getElementById('cb-edit-select') || {}).value || 'default';
+  const pw = await promptCustomPassphrase(pid);
   if (pw === null) return;
   const msg = document.getElementById('cb-msg');
   msg.innerHTML = '<span class="badge amber">Loading sealed payload settings…</span>';
   try {
-    const r = await api('/api/custom/load', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({passphrase: pw})});
+    const r = await api('/api/custom/load', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({passphrase: pw, payload_id: pid})});
     const m = r.meta || {};
+    document.getElementById('cb-name').value = m.payload_name || (pid === 'default' ? 'Default' : pid);
     document.getElementById('cb-wifi-ssid').value = m.wifi_ssid || '';
     document.getElementById('cb-wifi-pass').value = m.wifi_pass || '';
     document.getElementById('cb-script-url').value = m.script_url || '';
@@ -1559,6 +1616,7 @@ async function loadExistingCustom(){
     document.getElementById('cb-cname').value = m.computer_name || '';
     document.getElementById('cb-tz').value = m.timezone || 'Eastern Standard Time';
     document.getElementById('cb-skip-oobe').checked = m.skip_oobe !== false;
+    document.getElementById('cb-install-ssh').checked = !!(m.install_openssh || m.ssh_pubkey);
     document.getElementById('cb-ssh-pub').value = m.ssh_pubkey || '';
     const pk = m.product_keys || {};
     document.getElementById('cb-key-pro').value = pk.pro || '';
@@ -1568,13 +1626,28 @@ async function loadExistingCustom(){
     document.getElementById('cb-key-edu').value = pk.education || '';
     document.getElementById('cb-custom-ps').value = m.custom_ps || '';
     const wset = new Set(m.winget_apps || []);
-    document.querySelectorAll('.cb-wg').forEach(el => { el.checked = wset.has(el.value); });
+    const boxVals = new Set();
+    document.querySelectorAll('.cb-wg').forEach(el => { el.checked = wset.has(el.value); boxVals.add(el.value); });
+    const extras = (m.winget_apps || []).filter(x => !boxVals.has(x));
+    document.getElementById('cb-wg-extra').value = m.extra_winget_apps || extras.join(', ');
     document.getElementById('cb-enc-p1').value = pw;
     document.getElementById('cb-enc-p2').value = pw;
-    msg.innerHTML = '<span class="badge green">Loaded existing custom payload settings. Edit and save to re-seal.</span>';
+    msg.innerHTML = `<span class="badge green">Loaded "${esc(document.getElementById('cb-name').value)}". Edit and click Encrypt &amp; Save to update (or change Payload Name to save a copy).</span>`;
   } catch(e) {
     msg.innerHTML = `<span class="badge amber">${esc(e.message)}</span>`;
   }
+}
+async function deleteSelectedCustom(){
+  const pid = (document.getElementById('cb-edit-select') || {}).value || '';
+  if (!pid) return;
+  if (!confirm(`Permanently delete encrypted custom payload "${pid}" from this Kiosk?`)) return;
+  const msg = document.getElementById('cb-msg');
+  try {
+    await api('/api/custom/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({payload_id: pid})});
+    msg.innerHTML = `<span class="badge green">Deleted custom payload "${esc(pid)}".</span>`;
+    await loadSys();
+    populateCustomPayloadSelects();
+  } catch(e) { msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`; }
 }
 async function saveCustomPayload(){
   const msg = document.getElementById('cb-msg');
@@ -1583,17 +1656,21 @@ async function saveCustomPayload(){
   const p2 = document.getElementById('cb-enc-p2').value || '';
   if (p1.length < 4) { msg.innerHTML = '<span class="badge red">Passphrase must be at least 4 characters.</span>'; return; }
   if (p1 !== p2) { msg.innerHTML = '<span class="badge red">Passphrases do not match.</span>'; return; }
+  const payload_name = (document.getElementById('cb-name').value || '').trim() || 'Default';
   const winget_apps = Array.from(document.querySelectorAll('.cb-wg:checked')).map(el => el.value);
   const cfg = {
+    payload_name,
     wifi_ssid: document.getElementById('cb-wifi-ssid').value.trim(),
     wifi_pass: document.getElementById('cb-wifi-pass').value,
     script_url: document.getElementById('cb-script-url').value.trim(),
     winget_apps,
+    extra_winget_apps: (document.getElementById('cb-wg-extra').value || '').trim(),
     local_user: document.getElementById('cb-user').value.trim(),
     local_pass: document.getElementById('cb-user-pass').value,
     computer_name: document.getElementById('cb-cname').value.trim(),
     timezone: document.getElementById('cb-tz').value,
     skip_oobe: document.getElementById('cb-skip-oobe').checked,
+    install_openssh: document.getElementById('cb-install-ssh').checked,
     ssh_pubkey: document.getElementById('cb-ssh-pub').value.trim(),
     product_keys: {
       pro: document.getElementById('cb-key-pro').value.trim(),
@@ -1604,13 +1681,16 @@ async function saveCustomPayload(){
     },
     custom_ps: document.getElementById('cb-custom-ps').value,
   };
-  if (customEncrypted && !confirm('Overwrite the existing encrypted CustomPayload.tar.gz.enc on this Kiosk?')) return;
+  const targetSlug = payload_name.toLowerCase().replace(/[^a-z0-9\-_]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
+  const exists = customPayloads.some(p => p.id === (targetSlug === 'default' || targetSlug === 'custompayload' ? 'default' : targetSlug));
+  if (exists && !confirm(`Overwrite existing encrypted custom payload "${payload_name}"?`)) return;
   btn.disabled = true;
   msg.innerHTML = '<span class="badge amber">Encrypting custom payload (AES-256)…</span>';
   try {
-    const r = await api('/api/custom/build', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({cfg, passphrase: p1})});
-    msg.innerHTML = `<span class="badge green">Sealed CustomPayload.tar.gz.enc (${r.size_kb} KB) — ready to include on sticks!</span>`;
-    loadSys();
+    const r = await api('/api/custom/build', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({cfg, passphrase: p1, payload_name})});
+    msg.innerHTML = `<span class="badge green">Sealed "${esc(r.payload_name)}" (${r.size_kb} KB) — available in Tab 2 Custom Payload dropdown!</span>`;
+    await loadSys();
+    populateCustomPayloadSelects();
     setTimeout(() => { btn.disabled = false; }, 600);
   } catch(e) {
     msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
@@ -1651,19 +1731,22 @@ async function confirmBuild(){
   const d = disksCache.find(x=>x.path===selectedDisk);
   const variant = document.getElementById('b-variant').value;
   const drivers = document.getElementById('b-drivers').value;
-  const custom = document.getElementById('b-custom').checked;
+  const customId = (document.getElementById('b-custom-select') || {}).value || '';
+  const custom = !!customId;
+  const cpObj = customPayloads.find(x => x.id === customId);
   const applyBrand = !!(document.getElementById('b-brand') && document.getElementById('b-brand').checked);
   const skippay = document.getElementById('b-skippay').checked;
   let customPass = '';
-  if (custom && !skippay && customEncrypted) {
-    const pw = await promptCustomPassphrase();
+  if (custom && !skippay && (!cpObj || cpObj.encrypted)) {
+    const pw = await promptCustomPassphrase(customId);
     if (pw === null) return;
     customPass = pw;
   }
-  if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers}${custom?', +Custom Payload':''}${applyBrand?', +Branding':''})?`)) return;
+  const cpLbl = custom ? `, +Custom:${cpObj ? cpObj.name : customId}` : '';
+  if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers}${cpLbl}${applyBrand?', +Branding':''})?`)) return;
   try {
     await api('/api/build/start', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_custom:custom, custom_passphrase:customPass, skip_payload:skippay, apply_brand:applyBrand})});
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_custom:custom, custom_payload:customId, custom_passphrase:customPass, skip_payload:skippay, apply_brand:applyBrand})});
     pollJob();
     scrollToBuildLog();
   } catch(e){ alert(e.message); }
@@ -1674,11 +1757,13 @@ async function confirmUpgrade(){
   const variant = document.getElementById('b-variant').value;
   const drivers = document.getElementById('b-drivers').value;
   const upgWim = document.getElementById('b-upgwim').checked;
-  const custom = document.getElementById('b-custom').checked;
+  const customId = (document.getElementById('b-custom-select') || {}).value || '';
+  const custom = !!customId;
+  const cpObj = customPayloads.find(x => x.id === customId);
   const applyBrand = !!(document.getElementById('b-brand') && document.getElementById('b-brand').checked);
   let customPass = '';
-  if (custom && customEncrypted) {
-    const pw = await promptCustomPassphrase();
+  if (custom && (!cpObj || cpObj.encrypted)) {
+    const pw = await promptCustomPassphrase(customId);
     if (pw === null) return;
     customPass = pw;
   }
@@ -1689,18 +1774,19 @@ async function confirmUpgrade(){
   } catch(e) {
     return alert('Could not inspect stick: ' + e.message);
   }
+  const cpLbl = custom ? `, +Custom:${cpObj ? cpObj.name : customId}` : '';
   let msg;
   if (chk && chk.up_to_date) {
-    msg = `Stick ${d.path} (${d.model}) is ALREADY on the latest version (v${chk.stick_version} · build ${chk.stick_build}, ${variant}).\n\nClick OK to still sync P1/Tools/Kiosk/Drivers (${drivers}${custom?', +Custom Payload':''}${applyBrand?', +Branding':''}) — the 8 GiB Linux reflash will be skipped — or Cancel to skip.`;
+    msg = `Stick ${d.path} (${d.model}) is ALREADY on the latest version (v${chk.stick_version} · build ${chk.stick_build}, ${variant}).\n\nClick OK to still sync P1/Tools/Kiosk/Drivers (${drivers}${cpLbl}${applyBrand?', +Branding':''}) — the 8 GiB Linux reflash will be skipped — or Cancel to skip.`;
   } else {
     const cur = (chk && chk.stick_version) ? `v${chk.stick_version} (${chk.stick_build})` : 'older / unknown';
     const lat = chk ? `v${chk.kiosk_version} (${chk.kiosk_build})` : 'latest';
-    msg = `Update available on ${d.path} (${d.model}):\n  Stick: ${cur}\n  Kiosk: ${lat}\n\nUpgrade in-place? Updates EFI/GRUB + Linux (${variant}) + Tools + Kiosk + Drivers (${drivers}${custom?', +Custom Payload':''}${applyBrand?', +Branding':''}) while keeping Evidence/.`;
+    msg = `Update available on ${d.path} (${d.model}):\n  Stick: ${cur}\n  Kiosk: ${lat}\n\nUpgrade in-place? Updates EFI/GRUB + Linux (${variant}) + Tools + Kiosk + Drivers (${drivers}${cpLbl}${applyBrand?', +Branding':''}) while keeping Evidence/.`;
   }
   if(!confirm(msg)) return;
   try {
     await api('/api/build/upgrade', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_wim:upgWim, include_kiosk:true, include_custom:custom, custom_passphrase:customPass, apply_brand:applyBrand})});
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_wim:upgWim, include_kiosk:true, include_custom:custom, custom_payload:customId, custom_passphrase:customPass, apply_brand:applyBrand})});
     pollJob();
     scrollToBuildLog();
   } catch(e){ alert(e.message); }
@@ -2251,8 +2337,24 @@ async function gitUpdateKiosk(){
       btn.disabled = false;
     } else {
       const imgNote = r.images_patched ? ' · stick images patched' : '';
-      msg.innerHTML = `<span class="badge green">Updated to ${esc(r.new_version)} (${esc(r.commit)})${imgNote} — restarting UI…</span>`;
-      setTimeout(() => location.reload(), 4500);
+      const pv = document.getElementById('p-ver');
+      if (pv && r.new_version) pv.textContent = r.new_version;
+      msg.innerHTML = `<span class="badge green">Updated to ${esc(r.new_version)} (${esc(r.commit)})${imgNote} — waiting for Kiosk restart…</span>`;
+      const targetVer = r.new_version || '';
+      const deadline = Date.now() + 35000;
+      const waitRestart = async () => {
+        try {
+          const s = await api('/api/system?_t=' + Date.now());
+          if (s && s.version_str && (!targetVer || s.version_str === targetVer)) {
+            if (pv) pv.textContent = s.version_str;
+            location.href = location.pathname + '?_v=' + Date.now();
+            return;
+          }
+        } catch(_){}
+        if (Date.now() < deadline) setTimeout(waitRestart, 1200);
+        else location.href = location.pathname + '?_v=' + Date.now();
+      };
+      setTimeout(waitRestart, 2200);
     }
   } catch(e){
     msg.innerHTML = `<span class="badge red">Update failed: ${esc(e.message)}</span>`;
@@ -2340,23 +2442,16 @@ async function loadSys(){
     document.getElementById('p-disk').textContent = `Free: ${s.disk_free_gb} / ${s.disk_total_gb} GB`;
     const pm = document.getElementById('p-model');
     if(pm && s.host_model) pm.textContent = s.host_model;
+    const pv = document.getElementById('p-ver');
+    if(pv && s.version_str) pv.textContent = s.version_str;
     const net = s.net || {};
     const ips = (net.interfaces||[]).filter(i=>i.ips.length).map(i=>`${i.kind==='wifi'?'WiFi':'Eth'}:${i.ips[0].split('/')[0]}`).join(' · ');
     document.getElementById('p-ip').textContent = ips || 'Offline';
     document.getElementById('p-ip').className = 'pill ' + (ips ? 'ok' : 'warn');
     const vinfo = s.variants || {};
-    const lblCustom = document.getElementById('lbl-custom');
-    const lblCustomTxt = document.getElementById('lbl-custom-txt');
     customEncrypted = !!vinfo.custom_encrypted;
-    if (lblCustom) {
-      lblCustom.style.display = vinfo.has_custom ? '' : 'none';
-      if (!vinfo.has_custom) document.getElementById('b-custom').checked = false;
-    }
-    if (lblCustomTxt) {
-      lblCustomTxt.innerHTML = customEncrypted
-        ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Include Custom Payload'
-        : 'Include Custom Payload';
-    }
+    customPayloads = vinfo.custom_payloads || [];
+    populateCustomPayloadSelects();
     const br = s.brand || {};
     const lblBrand = document.getElementById('lbl-brand');
     const lblBrandTxt = document.getElementById('lbl-brand-txt');
@@ -2661,35 +2756,49 @@ class Handler(BaseHTTPRequestHandler):
                 dw.cancel_wipe()
                 return self._json(200, {"ok": True})
             if p == "/api/build/verify-custom":
-                return self._json(200, sb.verify_custom_passphrase(body.get("passphrase", "")))
+                return self._json(200, sb.verify_custom_passphrase(
+                    body.get("passphrase", ""),
+                    payload_id=body.get("payload_id", ""),
+                ))
             if p == "/api/custom/build":
                 return self._json(200, cp.build_encrypted_payload(
                     body.get("cfg") or {},
                     body.get("passphrase", ""),
+                    payload_name=body.get("payload_name", ""),
                     delete_plaintext=bool(body.get("delete_plaintext", False)),
                 ))
             if p == "/api/custom/load":
-                return self._json(200, cp.load_encrypted_payload_meta(body.get("passphrase", "")))
+                return self._json(200, cp.load_encrypted_payload_meta(
+                    body.get("passphrase", ""),
+                    payload_id=body.get("payload_id", ""),
+                ))
+            if p == "/api/custom/delete":
+                return self._json(200, cp.delete_custom_payload(body.get("payload_id", "")))
             if p == "/api/custom/export-usb":
-                return self._json(200, cp.export_enc_to_usb(body.get("part", "")))
+                return self._json(200, cp.export_enc_to_usb(
+                    body.get("part", ""),
+                    payload_id=body.get("payload_id", ""),
+                ))
             if p == "/api/custom/import-usb":
                 return self._json(200, cp.import_enc_from_usb(body.get("part", "")))
             if p == "/api/build/start":
                 dev = body.get("dev", "")
                 variant = body.get("variant", "standard")
                 drivers_mode = body.get("drivers_mode", "full")
-                include_custom = bool(body.get("include_custom", False))
+                custom_payload = body.get("custom_payload", "")
+                include_custom = bool(body.get("include_custom", False)) or bool(custom_payload)
                 custom_passphrase = body.get("custom_passphrase", "")
                 skip_payload = bool(body.get("skip_payload", False))
                 apply_brand = bool(body.get("apply_brand", False))
                 if include_custom and not skip_payload:
-                    sb.verify_custom_passphrase(custom_passphrase)
+                    sb.verify_custom_passphrase(custom_passphrase, payload_id=custom_payload)
                 _start_job(
                     "build",
                     f"Build WipeBench ({variant}, {drivers_mode}) on {dev}",
                     lambda: sb.build_stick(
                         dev, variant=variant, drivers_mode=drivers_mode,
-                        include_custom=include_custom, custom_passphrase=custom_passphrase,
+                        include_custom=include_custom, custom_payload=custom_payload,
+                        custom_passphrase=custom_passphrase,
                         skip_payload=skip_payload, apply_brand=apply_brand,
                         log_cb=_job_log, progress_cb=_job_prog,
                     ),
@@ -2707,19 +2816,21 @@ class Handler(BaseHTTPRequestHandler):
                 drivers_mode = body.get("drivers_mode", "full")
                 include_wim = bool(body.get("include_wim", False))
                 include_kiosk = bool(body.get("include_kiosk", True))
-                include_custom = bool(body.get("include_custom", False))
+                custom_payload = body.get("custom_payload", "")
+                include_custom = bool(body.get("include_custom", False)) or bool(custom_payload)
                 custom_passphrase = body.get("custom_passphrase", "")
                 force_p2 = bool(body.get("force_p2", False))
                 apply_brand = bool(body.get("apply_brand", False))
                 if include_custom:
-                    sb.verify_custom_passphrase(custom_passphrase)
+                    sb.verify_custom_passphrase(custom_passphrase, payload_id=custom_payload)
                 _start_job(
                     "upgrade",
                     f"Upgrade WipeBench Stick ({variant}, {drivers_mode}) on {dev}",
                     lambda: sb.upgrade_stick(
                         dev, variant=variant, drivers_mode=drivers_mode,
                         include_wim=include_wim, include_kiosk=include_kiosk,
-                        include_custom=include_custom, custom_passphrase=custom_passphrase,
+                        include_custom=include_custom, custom_payload=custom_payload,
+                        custom_passphrase=custom_passphrase,
                         force_p2=force_p2, apply_brand=apply_brand,
                         log_cb=_job_log, progress_cb=_job_prog,
                     ),
@@ -2886,8 +2997,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, br.reset_brand())
             if p == "/api/system/git-update":
                 res = git_self_update(force=bool(body.get("force", False)))
-                if res.get("restarting") and not IS_WINDOWS:
-                    threading.Timer(1.5, lambda: subprocess.run(["systemctl", "restart", "wipebench-station"])).start()
+                if res.get("restarting"):
+                    if IS_WINDOWS:
+                        def _win_restart():
+                            subprocess.Popen([sys.executable] + sys.argv, cwd=os.getcwd())
+                            os._exit(0)
+                        threading.Timer(1.2, _win_restart).start()
+                    else:
+                        threading.Timer(1.5, lambda: subprocess.run(["systemctl", "restart", "wipebench-station"])).start()
                 return self._json(200, res)
             if p == "/api/system/reboot":
                 if IS_WINDOWS:

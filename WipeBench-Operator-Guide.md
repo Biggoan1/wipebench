@@ -88,5 +88,11 @@ WipeBench Linux images (`linux-part.img`) remain 100% generic. Branding is store
 ## 6. Wipe Policy & Custom Payloads
 
 - **Wipe Method Policy (Tab 5):** Choose **Firmware Purge First → Overwrite Fallback** (recommended) or **Always Overwrite**, select the overwrite algorithm (`zero`, `one`, `random`, `dodshort`, `dod`, `ops2`, `gutmann`), and choose verification (`last`, `all`, `off`).
-- **Custom Payload Builder (Tab 2 → Build Custom Payload):** Builds an AES-256-CBC (PBKDF2-SHA256 200k) encrypted `CustomPayload.tar.gz.enc` containing `unattend.xml`, Wi-Fi XML, optional SSH public key, Windows edition product keys, winget app list, and optional remote bootstrap URL. Passphrase is verified before any disk is wiped and decrypted directly onto `P3` (zero plaintext on the Kiosk SSD).
+- **Multi-Payload Custom Payload Builder (Tab 2 → Build Custom Payload & Custom Payload Dropdown):**
+  - Store multiple named AES-256-CBC (PBKDF2-SHA256 200k) encrypted payloads (`CustomPayload.tar.gz.enc` + `CustomPayloads/<name>.tar.gz.enc`) and select any of them from the **Custom Payload** dropdown on Tab 2.
+  - Unlock & edit any existing sealed payload in place (or rename to save a copy), install **Win32-OpenSSH Server (`sshd`)** + multi-key **Fleet SSH Public Keys** (`administrators_authorized_keys`), pick quick Winget apps + arbitrary extra Winget IDs, set Wi-Fi XML, edition-matched Windows activation keys, OOBE/local admin, and remote bootstrap scripts. Passphrase is verified before any disk is wiped and decrypted directly onto `P3` (zero plaintext on the Kiosk SSD).
+- **Recommended Bench Hardware:**
+  - **M.2 NVMe & SATA Dock:** [Amazon (B0FR46D1R2)](https://www.amazon.com/dp/B0FR46D1R2)
+  - **M.2 SATA (NGFF) Adapter:** [Amazon (B07R6KNR4H)](https://www.amazon.com/dp/B07R6KNR4H)
+  - **3D-Printed M.2 SATA Slide-Over Retainer Clip:** `hardware/3d-prints/m2-sata-clip/slide-over-clip.stl` (print standing on back, no supports)
 - **USB SMART Health:** Tab 2 displays wear `% used`, power-on hours, and temperature for idle, unmounted USB NVMe/SATA enclosures (strictly gated off while any build/sync job is running or partitions are mounted).
