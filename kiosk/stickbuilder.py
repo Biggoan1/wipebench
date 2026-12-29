@@ -120,6 +120,99 @@ def _read_lock_from_part(part_dev):
     return {}
 
 
+_P3_INSPECT_CACHE = {}
+_P3_INSPECT_TTL_S = 30.0
+
+
+def _inspect_p3_dir(root_dir):
+    """Inspect a mounted WipeBench P3 (WIPEBENCHNTFS) root for branding, Wi-Fi SSIDs, custom payload, WIM, and drivers."""
+    info = {
+        "stick_brand": "",
+        "stick_wifi": [],
+        "stick_has_custom": False,
+        "stick_custom_name": "",
+        "stick_has_wim": False,
+        "stick_driver_packs": None,
+        "stick_generic_only": False,
+    }
+    if not root_dir or not os.path.isdir(root_dir):
+        return info
+    try:
+        bp = os.path.join(root_dir, "Branding", "brand.json")
+        if os.path.isfile(bp):
+            b = json.loads(open(bp, "r", encoding="utf-8-sig").read())
+            info["stick_brand"] = str(b.get("org_name") or b.get("app_title") or "").strip()
+    except Exception:
+        pass
+    try:
+        wp = os.path.join(root_dir, "Wifi", "stick-wifi.json")
+        if os.path.isfile(wp):
+            w = json.loads(open(wp, "r", encoding="utf-8-sig").read())
+            info["stick_wifi"] = [str(n.get("ssid") or "").strip() for n in (w.get("networks") or []) if str(n.get("ssid") or "").strip()]
+    except Exception:
+        pass
+    cdir = os.path.join(root_dir, "CustomJohn")
+    if os.path.isdir(cdir):
+        info["stick_has_custom"] = True
+        try:
+            mp = os.path.join(cdir, "payload-meta.json")
+            if os.path.isfile(mp):
+                m = json.loads(open(mp, "r", encoding="utf-8-sig").read())
+                info["stick_custom_name"] = str(m.get("payload_name") or "").strip()
+        except Exception:
+            pass
+    info["stick_has_wim"] = os.path.isfile(os.path.join(root_dir, "sources", "install.wim"))
+    ddir = os.path.join(root_dir, "Drivers")
+    if os.path.isdir(ddir):
+        try:
+            packs = [e.name for e in os.scandir(ddir) if e.is_dir() and not e.name.startswith(".")]
+            info["stick_driver_packs"] = len(packs)
+            if len(packs) == 0 and os.path.isdir(os.path.join(ddir, ".generic")):
+                info["stick_generic_only"] = True
+        except Exception:
+            pass
+    return info
+
+
+def _read_stick_p3_contents(part_dev, cache_key, job_running=False, force=False):
+    """Best-effort read-only inspection of P3 (WIPEBENCHNTFS) on Linux without leaving anything mounted."""
+    empty = {
+        "stick_brand": "", "stick_wifi": [], "stick_has_custom": False,
+        "stick_custom_name": "", "stick_has_wim": False,
+        "stick_driver_packs": None, "stick_generic_only": False,
+    }
+    if not part_dev or job_running:
+        return _P3_INSPECT_CACHE.get(cache_key, (0.0, empty))[1]
+    now = time.time()
+    if (not force) and cache_key in _P3_INSPECT_CACHE:
+        ts, cached = _P3_INSPECT_CACHE[cache_key]
+        if (now - ts) < _P3_INSPECT_TTL_S:
+            return cached
+    try:
+        mp = subprocess.check_output(["findmnt", "-n", "-o", "TARGET", part_dev], text=True, stderr=subprocess.DEVNULL).strip()
+        if mp:
+            res = _inspect_p3_dir(mp)
+            _P3_INSPECT_CACHE[cache_key] = (now, res)
+            return res
+    except Exception:
+        pass
+    mnt = tempfile.mkdtemp(prefix="wb-p3chk-")
+    try:
+        r = subprocess.run(["mount", "-t", "ntfs-3g", "-o", "ro", part_dev, mnt], capture_output=True, timeout=8)
+        if r.returncode != 0:
+            r = subprocess.run(["mount", "-o", "ro", part_dev, mnt], capture_output=True, timeout=8)
+        if r.returncode == 0:
+            res = _inspect_p3_dir(mnt)
+            _P3_INSPECT_CACHE[cache_key] = (now, res)
+            return res
+    except Exception:
+        pass
+    finally:
+        subprocess.run(["umount", mnt], capture_output=True, check=False)
+        shutil.rmtree(mnt, ignore_errors=True)
+    return empty
+
+
 def _win_disk_num(dev):
     """Extract integer disk number from '\\\\.\\PhysicalDrive2' or '2'."""
     m = re.search(r"(\d+)$", str(dev or "").strip())
@@ -152,6 +245,15 @@ def _win_list_disks():
         "    }"
         "  }"
         "  $wear=$null; $poh=$null; $temp=$null;"
+        "  $sbrand=''; $swifi=@(); $scust=$false; $scustn=''; $swim=$false; $sdrv=$null; $sgen=$false;"
+        "  if($p3l){"
+        "    $r3=$p3l+':\\';"
+        "    if(Test-Path ($r3+'Branding\\brand.json')){ try{ $b=(Get-Content ($r3+'Branding\\brand.json') -Raw | ConvertFrom-Json); $sbrand=$(if($b.org_name){[string]$b.org_name}elseif($b.app_title){[string]$b.app_title}else{''}) }catch{} }"
+        "    if(Test-Path ($r3+'Wifi\\stick-wifi.json')){ try{ $w=(Get-Content ($r3+'Wifi\\stick-wifi.json') -Raw | ConvertFrom-Json); $swifi=@($w.networks | ForEach-Object { [string]$_.ssid } | Where-Object { $_ }) }catch{} }"
+        "    if(Test-Path ($r3+'CustomJohn')){ $scust=$true; if(Test-Path ($r3+'CustomJohn\\payload-meta.json')){ try{ $m=(Get-Content ($r3+'CustomJohn\\payload-meta.json') -Raw | ConvertFrom-Json); if($m.payload_name){ $scustn=[string]$m.payload_name } }catch{} } }"
+        "    $swim=[bool](Test-Path ($r3+'sources\\install.wim'));"
+        "    if(Test-Path ($r3+'Drivers')){ $dp=@(Get-ChildItem ($r3+'Drivers') -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.*' }); $sdrv=$dp.Count; if($sdrv -eq 0 -and (Test-Path ($r3+'Drivers\\.generic'))){ $sgen=$true } }"
+        "  }"
         "  if($d.BusType -eq 'USB' -and -not $d.IsBoot -and -not $d.IsSystem){"
         "    $pd=Get-PhysicalDisk | Where-Object { $_.DeviceId -eq [string]$d.Number } | Select-Object -First 1;"
         "    if($pd){ $rc=$pd | Get-StorageReliabilityCounter; if($rc){ $wear=$rc.Wear; $poh=$rc.PowerOnHours; $temp=$rc.Temperature } }"
@@ -165,6 +267,8 @@ def _win_list_disks():
         "    lock_build=$(if($lock.kiosk_build){[string]$lock.kiosk_build}else{''});"
         "    lock_sha=$(if($lock.linux_sha256){[string]$lock.linux_sha256}else{''});"
         "    lock_var=$(if($lock.variant){[string]$lock.variant}else{''});"
+        "    stick_brand=$sbrand; stick_wifi=@($swifi); stick_has_custom=$scust; stick_custom_name=$scustn;"
+        "    stick_has_wim=$swim; stick_driver_packs=$sdrv; stick_generic_only=$sgen;"
         "    wear=$wear; poh=$poh; temp=$temp;"
         "  }"
         "};"
@@ -236,6 +340,13 @@ def _win_list_disks():
             "stick_build": sbuild,
             "stick_sha256": ssha,
             "stick_variant": (item.get("lock_var") or "").strip(),
+            "stick_brand": (item.get("stick_brand") or "").strip(),
+            "stick_wifi": [str(x).strip() for x in (item.get("stick_wifi") or []) if str(x).strip()],
+            "stick_has_custom": bool(item.get("stick_has_custom")),
+            "stick_custom_name": (item.get("stick_custom_name") or "").strip(),
+            "stick_has_wim": bool(item.get("stick_has_wim")),
+            "stick_driver_packs": int(item["stick_driver_packs"]) if item.get("stick_driver_packs") is not None else None,
+            "stick_generic_only": bool(item.get("stick_generic_only")),
             "p1_letter": item.get("p1_letter") or "",
             "p3_letter": item.get("p3_letter") or "",
             "kiosk_version": wbver.VERSION,
@@ -493,10 +604,19 @@ def list_disks(job_running=False, force_smart=False):
         disk_mounted = _disk_has_mounts(d, path)
         stick_ver, stick_build = "", ""
         linux_up_to_date = False
+        p3_info = {
+            "stick_brand": "", "stick_wifi": [], "stick_has_custom": False,
+            "stick_custom_name": "", "stick_has_wim": False,
+            "stick_driver_packs": None, "stick_generic_only": False,
+        }
         if is_wipebench and is_usb and (not is_boot) and (not is_dock) and len(children) >= 2 and (not job_running):
             p2_path = children[1].get("path") or ""
             stick_ver, stick_build = _read_ext4_version(p2_path)
             linux_up_to_date = bool(stick_ver) and (stick_ver == wbver.VERSION) and (stick_build == wbver.BUILD)
+            if len(children) >= 3:
+                p3_path = children[2].get("path") or ""
+                p3_ck = (p3_path, size, (d.get("serial") or "").strip())
+                p3_info = _read_stick_p3_contents(p3_path, p3_ck, job_running=job_running, force=force_smart)
         eligible = is_usb and (not is_boot) and (not is_dock) and size >= 20 * (1024 ** 3)
         smart = {}
         if eligible and name.startswith("sd"):
@@ -538,6 +658,13 @@ def list_disks(job_running=False, force_smart=False):
             "is_wipebench": is_wipebench,
             "stick_version": stick_ver,
             "stick_build": stick_build,
+            "stick_brand": p3_info["stick_brand"],
+            "stick_wifi": p3_info["stick_wifi"],
+            "stick_has_custom": p3_info["stick_has_custom"],
+            "stick_custom_name": p3_info["stick_custom_name"],
+            "stick_has_wim": p3_info["stick_has_wim"],
+            "stick_driver_packs": p3_info["stick_driver_packs"],
+            "stick_generic_only": p3_info["stick_generic_only"],
             "kiosk_version": wbver.VERSION,
             "kiosk_build": wbver.BUILD,
             "linux_up_to_date": linux_up_to_date,

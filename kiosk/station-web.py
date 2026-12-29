@@ -696,7 +696,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
   <section id="tab-build" class="tab">
     <div class="grid2">
       <div class="card">
-        <h2><span>Target USB Disk</span><button class="btn sm" onclick="loadDisks(true)">Refresh Disks</button></h2>
+        <h2><span>Target USB Disk</span><button class="btn sm" id="btn-refresh-disks" onclick="loadDisks(true)">Refresh Disks</button></h2>
         <div id="disk-list">Loading disks…</div>
       </div>
       <div class="card">
@@ -1696,10 +1696,41 @@ function renderDisks(){
     const titleModel = d.nvme_model || d.model || d.vendor || 'USB Disk';
     const bridgeNote = (d.nvme_model && d.model && d.nvme_model !== d.model) ? ` · Bridge: ${d.model}` : '';
     const snNote = d.nvme_serial ? ` · SN ${d.nvme_serial}` : '';
+    let stickChips = '';
+    if (d.eligible && d.is_wipebench) {
+      const chips = [];
+      if (d.stick_brand) {
+        chips.push(`<span class="badge teal">Brand: ${esc(d.stick_brand)}</span>`);
+      } else {
+        chips.push(`<span class="badge" style="opacity:.75">Brand: Generic</span>`);
+      }
+      const wifis = d.stick_wifi || [];
+      if (wifis.length) {
+        const wLbl = wifis.slice(0, 2).join(', ') + (wifis.length > 2 ? ` +${wifis.length - 2}` : '');
+        chips.push(`<span class="badge teal">Wi-Fi: ${esc(wLbl)}</span>`);
+      } else {
+        chips.push(`<span class="badge" style="opacity:.75">Wi-Fi: none</span>`);
+      }
+      if (d.stick_has_custom) {
+        chips.push(`<span class="badge amber">Custom: ${esc(d.stick_custom_name || 'CustomJohn')}</span>`);
+      }
+      if (d.stick_has_wim) {
+        chips.push(`<span class="badge green">Win11 WIM</span>`);
+      } else {
+        chips.push(`<span class="badge" style="opacity:.75">No WIM</span>`);
+      }
+      if (d.stick_driver_packs !== null && d.stick_driver_packs !== undefined && d.stick_driver_packs > 0) {
+        chips.push(`<span class="badge green">${d.stick_driver_packs} driver packs</span>`);
+      } else if (d.stick_generic_only) {
+        chips.push(`<span class="badge teal">Generic drivers</span>`);
+      }
+      stickChips = `<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:6px">${chips.join('')}</div>`;
+    }
     return `<div class="${cls}" onclick="${d.eligible?`selectDisk('${esc(d.path)}')`:''}">
-      <div>
+      <div style="min-width:0">
         <div style="font-weight:800;font-size:16px">${esc(d.path)} — ${esc(titleModel)} (${d.size_gb} GB)</div>
         <div style="color:var(--muted);font-size:13px">Bus: ${esc(d.tran)}${esc(bridgeNote)}${d.usb_id?' · USB '+esc(d.usb_id):''}${esc(snNote)}${d.labels.length?' · Labels: '+esc(d.labels.join(', ')):''}</div>
+        ${stickChips}
       </div>
       <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex-shrink:0">
         ${badge}
@@ -1709,10 +1740,20 @@ function renderDisks(){
   }).join('') || '<div class="empty">No disks detected.</div>';
 }
 async function loadDisks(force=false){
+  const btn = document.getElementById('btn-refresh-disks');
+  if (force && btn) { btn.disabled = true; btn.textContent = 'Refreshing…'; }
   try {
-    disksCache = await api(force ? '/api/build/disks?force=1' : '/api/build/disks');
+    const url = force ? `/api/build/disks?force=1&_t=${Date.now()}` : `/api/build/disks?_t=${Date.now()}`;
+    disksCache = await api(url);
     renderDisks();
-  } catch(e){ document.getElementById('disk-list').textContent = e.message; }
+    if (force && btn) {
+      btn.textContent = 'Refreshed ✓';
+      setTimeout(() => { btn.textContent = 'Refresh Disks'; btn.disabled = false; }, 1200);
+    }
+  } catch(e){
+    document.getElementById('disk-list').textContent = e.message;
+    if (btn) { btn.textContent = 'Refresh Disks'; btn.disabled = false; }
+  }
 }
 function selectDisk(p){ selectedDisk = p; renderDisks(); }
 function scrollToBuildLog(){
@@ -3127,7 +3168,7 @@ async function pollJob(){
     const bwsl = document.getElementById('btn-build-wsl'); if(bwsl) bwsl.disabled = j.running;
     if (lastJobRunning && !j.running) {
       if (j.kind === 'upgrade' || j.kind === 'build' || j.kind === 'sync') {
-        loadDisks();
+        loadDisks(true);
       } else if ((j.kind === 'wim' || j.kind === 'wim_update') && typeof loadWimInfo === 'function') {
         loadWimInfo();
       } else if ((j.kind === 'linux_dl' || j.kind === 'linux_build') && typeof loadLinuxStatus === 'function') {
