@@ -254,19 +254,41 @@ if ($pyInfo -and $pyInfo.Version -ge $minPy) {
 }
 
 # 3. Optional WSL2 check (only needed for building custom Linux OS images locally)
-function Test-WslDistroReady {
+function Get-WslState {
     $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
-    if (-not $wsl) { return $false }
+    if (-not $wsl) { return [pscustomobject]@{ Installed = $false; HasDistro = $false; Version = ''; Distros = @() } }
+    $distros = @()
     try {
         $raw = & wsl.exe -l -q 2>$null
-        $lines = @($raw | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ -and $_ -notlike 'docker-desktop*' })
-        return ($LASTEXITCODE -eq 0 -and $lines.Count -gt 0)
-    } catch { return $false }
+        if ($LASTEXITCODE -eq 0) {
+            $distros = @($raw | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ -and $_ -notlike 'docker-desktop*' })
+        }
+    } catch { }
+    $wslVer = ''
+    $installed = ($distros.Count -gt 0)
+    try {
+        $vraw = & wsl.exe --version 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $installed = $true
+            $first = @($vraw | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ }) | Select-Object -First 1
+            if ($first) { $wslVer = $first }
+        }
+    } catch { }
+    return [pscustomobject]@{
+        Installed = $installed
+        HasDistro = ($distros.Count -gt 0)
+        Version   = $wslVer
+        Distros   = $distros
+    }
 }
 
 if (-not $SkipWSLCheck) {
-    if (Test-WslDistroReady) {
-        Say "[OK] WSL2 Linux distro detected (local Linux image builds enabled)." Green
+    $wslState = Get-WslState
+    if ($wslState.HasDistro) {
+        Say "[OK] WSL2 ready ($($wslState.Distros -join ', ')) - local Linux image builds enabled." Green
+    } elseif ($wslState.Installed) {
+        $vNote = if ($wslState.Version) { " ($($wslState.Version))" } else { '' }
+        Say "[OK] WSL2 detected$vNote. (Using prebuilt GitHub Releases on Tab 2; run with -InstallWSL if this admin profile also needs a Debian distro.)" Green
     } else {
         if ($InstallWSL) {
             Say "Installing WSL2 (Debian)..." Cyan
