@@ -161,6 +161,11 @@ if [ -z "$BROWSER" ]; then
   exec xfce4-terminal --title="WipeBench Kiosk Error" -e "bash -c 'cat $LOG; read -r -p \"Press Enter...\" _'"
 fi
 
+mkdir -p /tmp/wb-live-chrome/Default
+cat > /tmp/wb-live-chrome/Default/Preferences <<'EOF'
+{"credentials_enable_service":false,"credentials_enable_autosignin":false,"profile":{"password_manager_enabled":false},"autofill":{"enabled":false,"profile_enabled":false,"credit_card_enabled":false}}
+EOF
+
 log "Launching $BROWSER in kiosk mode..."
 exec "$BROWSER" \
   --no-sandbox \
@@ -170,7 +175,8 @@ exec "$BROWSER" \
   --noerrdialogs \
   --disable-infobars \
   --disable-session-crashed-bubble \
-  --disable-features=TranslateUI \
+  --disable-features=TranslateUI,PasswordManagerOnboarding \
+  --password-store=basic \
   --overscroll-history-navigation=0 \
   --force-device-scale-factor="$SCALE" \
   --user-data-dir=/tmp/wb-live-chrome \

@@ -11,7 +11,7 @@ done
 clear || true
 
 echo "======================================================================"
-echo "   WIPEBENCH KIOSK INSTALLER (v3.2.2 · 2026.12.29.9)"
+echo "   WIPEBENCH KIOSK INSTALLER (v3.2.3 · 2026.12.29.10)"
 echo "======================================================================"
 echo ""
 
@@ -191,6 +191,16 @@ if [ -d /opt/wipebench-station ]; then
     [ -f "/opt/wipebench/$s" ] && cp -a "/opt/wipebench/$s" "/target/opt/wipebench-station/$s" && chmod +x "/target/opt/wipebench-station/$s"
   done
   [ -f /opt/wipebench-station/wipebench-kiosk ] && cp -a /opt/wipebench-station/wipebench-kiosk /target/usr/local/bin/wipebench-kiosk && chmod +x /target/usr/local/bin/wipebench-kiosk
+  for pdir in /target/etc/opt/chrome/policies/managed /target/etc/chromium/policies/managed; do
+    mkdir -p "$pdir"
+    cat > "$pdir/wipebench-kiosk.json" <<'POL'
+{
+  "PasswordManagerEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false
+}
+POL
+  done
 fi
 
 echo "[4/6] Configuring new Kiosk identity, fstab, swap, and UEFI GRUB..."
