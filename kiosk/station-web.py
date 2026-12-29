@@ -294,12 +294,21 @@ def git_self_update(force=False):
         updated = 0
         for f in os.listdir(kiosk_src):
             sp = os.path.join(kiosk_src, f)
-            if os.path.isfile(sp) and (f.endswith((".py", ".sh")) or f == "wipebench-kiosk"):
+            if os.path.isfile(sp) and (f.endswith((".py", ".sh", ".cfg")) or f == "wipebench-kiosk"):
                 dp = os.path.join(app_dir, f)
                 shutil.copy2(sp, dp)
                 if f.endswith(".sh") or f == "wipebench-kiosk":
                     os.chmod(dp, 0o755)
                 updated += 1
+        cfg_src = os.path.join(tmp, "config")
+        if os.path.isdir(cfg_src):
+            cfg_dst = os.path.join(app_dir, "config")
+            os.makedirs(cfg_dst, exist_ok=True)
+            for cf in os.listdir(cfg_src):
+                sp = os.path.join(cfg_src, cf)
+                if os.path.isfile(sp) and cf.endswith(".json"):
+                    shutil.copy2(sp, os.path.join(cfg_dst, cf))
+                    updated += 1
         wk = os.path.join(app_dir, "wipebench-kiosk")
         if os.path.isfile(wk) and os.path.isdir("/usr/local/bin"):
             shutil.copy2(wk, "/usr/local/bin/wipebench-kiosk")
@@ -684,6 +693,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         <span>Master Driver Repository (<span id="d-summary">loading…</span>)</span>
         <div class="row">
           <button class="btn sm primary" onclick="checkDriverUpdates()">Check Updates</button>
+          <button class="btn sm" onclick="openVendorModal()">+ Vendors / Import</button>
           <button class="btn sm amber" onclick="rebuildGeneric()">Rebuild .generic</button>
           <button class="btn sm" onclick="rebuildSku()">Rebuild SKU Index</button>
           <button class="btn sm" onclick="loadDrivers(true)">Refresh</button>
@@ -691,7 +701,15 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       </h2>
       <div id="d-updates"></div>
       <div class="row" style="margin:10px 0">
-        <input type="text" id="d-search-q" data-osk="1" placeholder="Search Dell / Surface / Panasonic catalog (e.g. Latitude 5450, CF33-4, 0CDC)…" style="flex:1;min-width:240px" onkeydown="if(event.key==='Enter')searchCatalog()">
+        <select id="d-search-vendor" style="min-width:160px">
+          <option value="all">All Vendors</option>
+          <option value="dell">Dell</option>
+          <option value="hp">HP</option>
+          <option value="lenovo">Lenovo</option>
+          <option value="microsoft">Microsoft</option>
+          <option value="panasonic">Panasonic</option>
+        </select>
+        <input type="text" id="d-search-q" data-osk="1" placeholder="Search Dell / HP / Lenovo / Surface / Panasonic (e.g. EliteBook 840, ThinkPad T14, Latitude 5450, 896D)…" style="flex:1;min-width:240px" onkeydown="if(event.key==='Enter')searchCatalog()">
         <button class="btn primary" onclick="searchCatalog()">Search Catalog</button>
       </div>
       <div id="d-search-results"></div>
@@ -1009,6 +1027,52 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         <button type="button" class="btn sm" onclick="loadCustomUsbList()">Refresh USB</button>
       </div>
       <div id="cb-usb-list" style="font-size:13px;color:var(--muted)">Click Refresh USB to export/import CustomPayload.tar.gz.enc.</div>
+    </div>
+  </div>
+</div>
+
+<!-- Hardware Vendors & Custom Driver Pack Import Modal -->
+<div id="vendor-modal" style="display:none;position:fixed;inset:0;z-index:1780;background:rgba(0,0,0,.68);align-items:center;justify-content:center;padding:12px">
+  <div class="card" style="width:100%;max-width:760px;max-height:92vh;overflow:auto;margin:0;box-shadow:0 16px 40px rgba(0,0,0,.5)">
+    <h2 style="margin-bottom:10px">
+      <span>Hardware Vendors &amp; Custom Driver Pack Import</span>
+      <button type="button" class="btn sm" onclick="closeVendorModal()">Close</button>
+    </h2>
+    <div style="color:var(--muted);font-size:13px;margin-bottom:12px">
+      Built-in catalogs cover <b>Dell</b>, <b>HP</b>, <b>Lenovo</b>, <b>Microsoft Surface</b>, and <b>Panasonic</b>. Add any additional OEM (Acer, ASUS, Getac, Framework, etc.) or import a driver pack from a local folder, archive (.zip/.cab/.exe/.msi/.wim), or direct URL.
+    </div>
+    <div style="border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:14px;background:var(--panel2)">
+      <div style="font-weight:700;margin-bottom:8px">Configured Vendors</div>
+      <div id="vm-list" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px"></div>
+      <div style="font-weight:600;font-size:13px;margin:8px 0 6px">Add Custom Vendor</div>
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <input type="text" id="vm-name" data-osk="1" placeholder="Vendor Name (e.g. Getac, ASUS)" style="flex:1;min-width:150px">
+        <input type="text" id="vm-dmi" data-osk="1" placeholder="DMI match strings (comma-separated, e.g. getac)" style="flex:1;min-width:180px">
+        <input type="text" id="vm-url" data-osk="1" placeholder="Optional JSON Catalog URL" style="flex:2;min-width:220px">
+        <button type="button" class="btn sm primary" onclick="saveCustomVendor()">Save Vendor</button>
+      </div>
+      <div id="vm-msg" style="font-size:13px;margin-top:6px"></div>
+    </div>
+    <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--panel2)">
+      <div style="font-weight:700;margin-bottom:8px">Import Custom Driver Pack (Any Vendor)</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
+        <input type="text" id="imp-vendor" data-osk="1" placeholder="Vendor (e.g. HP, Lenovo, Getac)">
+        <input type="text" id="imp-model" data-osk="1" placeholder="Model Name (e.g. B360 G2)">
+        <input type="text" id="imp-source" data-osk="1" placeholder="Direct URL (https://...) OR local path (folder/.zip/.cab/.exe/.msi/.wim)" style="grid-column:1/-1">
+        <input type="text" id="imp-skus" data-osk="1" placeholder="Optional System SKUs / SystemIds (comma-separated)">
+        <input type="text" id="imp-version" data-osk="1" placeholder="Optional Version (e.g. 2026.12)">
+        <input type="text" id="imp-match" data-osk="1" placeholder="Optional Auto-Match Wildcard (e.g. *B360*)">
+        <select id="imp-match-on">
+          <option value="model">Match against DMI Model</option>
+          <option value="baseboard">Match against DMI Baseboard</option>
+          <option value="sku">Match against DMI SystemSKU</option>
+          <option value="vendor">Match against DMI Vendor</option>
+        </select>
+      </div>
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <div id="imp-msg" style="font-size:13px;color:var(--muted)">New vendors are registered automatically in Drivers/custom-vendors.json.</div>
+        <button type="button" class="btn primary" onclick="importCustomPack()">Import Driver Pack</button>
+      </div>
     </div>
   </div>
 </div>
@@ -1664,7 +1728,93 @@ async function downloadMsWim(){
 }
 
 // --- DRIVERS ---
+let vendorsCache = [];
+async function loadVendors(){
+  try {
+    const vs = await api('/api/drivers/vendors');
+    vendorsCache = vs || [];
+    const sel = document.getElementById('d-search-vendor');
+    if(sel){
+      const cur = sel.value || 'all';
+      sel.innerHTML = '<option value="all">All Vendors</option>' +
+        vendorsCache.map(v => `<option value="${esc(v.id)}">${esc(v.name)}${v.builtin?'':' (custom)'}</option>`).join('');
+      if(Array.from(sel.options).some(o => o.value === cur)) sel.value = cur;
+    }
+    renderVendorList();
+  } catch(e){}
+}
+function renderVendorList(){
+  const box = document.getElementById('vm-list');
+  if(!box) return;
+  box.innerHTML = vendorsCache.map(v => `<span class="badge ${v.builtin?'teal':'amber'}" style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px">
+    <b>${esc(v.name)}</b> <span style="opacity:.8">(${esc(v.catalog_type||'manual')})</span>
+    ${v.builtin ? '' : `<button type="button" class="btn sm danger" style="padding:2px 6px;min-height:auto;font-size:11px" onclick="deleteCustomVendor('${esc(v.id)}')">✕</button>`}
+  </span>`).join('') || '<span style="color:var(--muted)">No vendors loaded.</span>';
+}
+function openVendorModal(){
+  loadVendors();
+  document.getElementById('vm-msg').innerHTML = '';
+  document.getElementById('imp-msg').textContent = 'New vendors are registered automatically in Drivers/custom-vendors.json.';
+  document.getElementById('vendor-modal').style.display = 'flex';
+}
+function closeVendorModal(){
+  closeOsk();
+  document.getElementById('vendor-modal').style.display = 'none';
+}
+async function saveCustomVendor(){
+  const name = (document.getElementById('vm-name').value||'').trim();
+  const dmi = (document.getElementById('vm-dmi').value||'').trim();
+  const url = (document.getElementById('vm-url').value||'').trim();
+  const msg = document.getElementById('vm-msg');
+  if(!name){ msg.innerHTML = '<span class="badge red">Vendor name is required.</span>'; return; }
+  try {
+    await api('/api/drivers/vendors', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name, dmi_patterns: dmi || name.toLowerCase(), catalog_url: url})
+    });
+    document.getElementById('vm-name').value = '';
+    document.getElementById('vm-dmi').value = '';
+    document.getElementById('vm-url').value = '';
+    msg.innerHTML = `<span class="badge green">Saved custom vendor "${esc(name)}".</span>`;
+    loadVendors();
+  } catch(e){ msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`; }
+}
+async function deleteCustomVendor(vid){
+  if(!confirm(`Remove custom vendor "${vid}"? (Existing driver folders are kept.)`)) return;
+  try {
+    await api('/api/drivers/vendors/delete', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({id: vid})
+    });
+    loadVendors();
+  } catch(e){ alert(e.message); }
+}
+async function importCustomPack(){
+  const body = {
+    vendor: (document.getElementById('imp-vendor').value||'').trim(),
+    model: (document.getElementById('imp-model').value||'').trim(),
+    source: (document.getElementById('imp-source').value||'').trim(),
+    skus: (document.getElementById('imp-skus').value||'').trim(),
+    version: (document.getElementById('imp-version').value||'').trim(),
+    match_pattern: (document.getElementById('imp-match').value||'').trim(),
+    match_on: document.getElementById('imp-match-on').value || 'model',
+  };
+  if(!body.vendor || !body.model || !body.source){
+    document.getElementById('imp-msg').innerHTML = '<span class="badge red">Vendor, Model Name, and Source (URL or path) are required.</span>';
+    return;
+  }
+  try {
+    await api('/api/drivers/import', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    closeVendorModal();
+    pollJob();
+    scrollToDriverLog();
+  } catch(e){ document.getElementById('imp-msg').innerHTML = `<span class="badge red">${esc(e.message)}</span>`; }
+}
 async function loadDrivers(force){
+  loadVendors();
   try {
     const a = await api('/api/drivers/audit' + (force?'?force=1':''));
     installedPacks = a.packs || [];
@@ -1717,7 +1867,7 @@ async function updateSelectedPacks(){
         vendor: p.vendor, model: p.model, url: p.url,
         version: p.latest_version || p.version || '',
         released: p.latest_released || p.released || '',
-        skus: p.skus || '', md5: p.md5 || '', folder_name: p.folder || '', page_url: p.page_url || ''
+        skus: p.skus || '', md5: p.md5 || '', sha256: p.sha256 || '', folder_name: p.folder || '', page_url: p.page_url || ''
       }))})
     });
     pollJob();
@@ -1726,7 +1876,7 @@ async function updateSelectedPacks(){
 }
 async function checkDriverUpdates(){
   const el = document.getElementById('d-updates');
-  el.innerHTML = '<div style="color:var(--amber);padding:8px">Fetching live Dell &amp; Surface catalogs…</div>';
+  el.innerHTML = '<div style="color:var(--amber);padding:8px">Fetching live Dell, HP, Lenovo, Surface &amp; Panasonic catalogs…</div>';
   try {
     const r = await api('/api/drivers/updates?force=1');
     outdatedPacks = r.outdated || [];
@@ -1754,10 +1904,11 @@ async function checkDriverUpdates(){
 async function searchCatalog(){
   closeOsk();
   const q = document.getElementById('d-search-q').value;
+  const vendor = (document.getElementById('d-search-vendor')||{}).value || 'all';
   const el = document.getElementById('d-search-results');
   el.innerHTML = '<div style="color:var(--muted);padding:6px">Searching catalogs…</div>';
   try {
-    const hits = await api('/api/drivers/search?q=' + encodeURIComponent(q));
+    const hits = await api('/api/drivers/search?vendor=' + encodeURIComponent(vendor) + '&q=' + encodeURIComponent(q));
     searchHits = hits || [];
     if(!searchHits.length){ el.innerHTML = '<div style="color:var(--muted);padding:6px">No catalog matches.</div>'; return; }
     el.innerHTML = `<div class="scroll" style="max-height:240px"><table><thead><tr><th>Model</th><th>Vendor</th><th>Version</th><th>SKUs</th><th>Size</th><th></th></tr></thead><tbody>` +
@@ -1772,7 +1923,7 @@ async function dlPack(p){
   const body = {
     vendor: p.vendor, model: p.model, url: p.url, page_url: p.page_url || '',
     version: p.latest_version || p.version || '', released: p.latest_released || p.released || '',
-    skus: p.skus || '', md5: p.md5 || '', folder_name: p.folder || ''
+    skus: p.skus || '', md5: p.md5 || '', sha256: p.sha256 || '', folder_name: p.folder || ''
   };
   try { await api('/api/drivers/download', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}); pollJob(); scrollToDriverLog(); }
   catch(e){ alert(e.message); }
@@ -2077,8 +2228,8 @@ async function pollJob(){
         loadDisks();
       } else if (j.kind === 'wim' && typeof loadWimInfo === 'function') {
         loadWimInfo();
-      } else if ((j.kind === 'generic' || j.kind === 'drivers') && typeof loadDrivers === 'function') {
-        loadDrivers();
+      } else if ((j.kind === 'generic' || j.kind === 'drivers' || j.kind === 'driver_dl' || j.kind === 'driver_batch' || j.kind === 'driver_import') && typeof loadDrivers === 'function') {
+        loadDrivers(true);
       }
     }
     lastJobRunning = !!j.running;
@@ -2338,11 +2489,17 @@ class Handler(BaseHTTPRequestHandler):
                     AUDIT_CACHE["data"] = dm.audit()
                     AUDIT_CACHE["ts"] = time.time()
                 return self._json(200, AUDIT_CACHE["data"])
+            if p == "/api/drivers/vendors":
+                return self._json(200, dm.load_vendors())
             if p == "/api/drivers/updates":
                 force = qs.get("force", ["0"])[0] == "1"
                 return self._json(200, dm.check_updates(force=force))
             if p == "/api/drivers/search":
-                return self._json(200, dm.search_catalog(qs.get("q", [""])[0]))
+                return self._json(200, dm.search_catalog(
+                    qs.get("q", [""])[0],
+                    vendor=qs.get("vendor", ["all"])[0],
+                    force=(qs.get("force", ["0"])[0] == "1"),
+                ))
             if p == "/api/net/status":
                 return self._json(200, nm.get_status())
             if p == "/api/net/scan":
@@ -2497,6 +2654,7 @@ class Handler(BaseHTTPRequestHandler):
                                 released=pk.get("released", ""),
                                 skus=pk.get("skus", ""),
                                 md5=pk.get("md5", ""),
+                                sha256=pk.get("sha256", ""),
                                 folder_name=pk.get("folder_name", ""),
                                 page_url=pk.get("page_url", ""),
                                 log_cb=_job_log,
@@ -2529,11 +2687,42 @@ class Handler(BaseHTTPRequestHandler):
                         released=body.get("released", ""),
                         skus=body.get("skus", ""),
                         md5=body.get("md5", ""),
+                        sha256=body.get("sha256", ""),
                         folder_name=body.get("folder_name", ""),
                         page_url=body.get("page_url", ""),
                         log_cb=_job_log,
                     ),
                 )
+                return self._json(200, {"ok": True})
+            if p == "/api/drivers/vendors":
+                v = dm.save_custom_vendor(
+                    name=body.get("name", ""),
+                    dmi_patterns=body.get("dmi_patterns"),
+                    folder_prefixes=body.get("folder_prefixes"),
+                    catalog_url=body.get("catalog_url", ""),
+                )
+                return self._json(200, {"ok": True, "vendor": v})
+            if p == "/api/drivers/vendors/delete":
+                ok = dm.delete_custom_vendor(body.get("id", ""))
+                return self._json(200, {"ok": ok})
+            if p == "/api/drivers/import":
+                vendor = body.get("vendor", "")
+                model = body.get("model", "")
+                source = body.get("source", "")
+                if not vendor or not model or not source:
+                    return self._json(400, {"error": "vendor, model, and source required"})
+                def _run_imp():
+                    res = dm.import_custom_pack(
+                        vendor=vendor, model=model, source=source,
+                        version=body.get("version", ""),
+                        skus=body.get("skus", ""),
+                        match_pattern=body.get("match_pattern", ""),
+                        match_on=body.get("match_on", "model"),
+                        log_cb=_job_log,
+                    )
+                    AUDIT_CACHE["ts"] = 0
+                    return res
+                _start_job("driver_import", f"Import Driver Pack: {vendor} {model}", _run_imp)
                 return self._json(200, {"ok": True})
             if p == "/api/drivers/rebuild-generic":
                 _start_job("generic", "Rebuild .generic fallback driver tiers", lambda: dm.rebuild_generic(log_cb=_job_log))

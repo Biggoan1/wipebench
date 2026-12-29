@@ -18,9 +18,14 @@ Zero-WinPE single-boot automation for Dell, Surface, Panasonic, and generic UEFI
        - Stages matched model drivers into C:\\Windows\\Setup\\Drivers\\ + Unattend.xml specialize pnputil.
        - Generates UEFI BCD system store + registers UEFI NVRAM boot entry.
 """
-import csv, fcntl, fnmatch, json, os, re, shutil, struct, subprocess, time
+import csv, fnmatch, json, os, re, shutil, struct, subprocess, time
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows host (pcwipe only runs on Linux live USB)
 
 import dockwipe as dw
+import drivermanager as dm
 import jmnvme as jm
 import winreimage as wr
 
@@ -135,22 +140,28 @@ def host_profile():
     sku = _dmi("product_sku") or ""
     bios_ver = _dmi("bios_version") or ""
     vlow = vendor.lower()
-    is_dell = "dell" in vlow
-    is_panasonic = "panasonic" in vlow
-    is_surface = ("microsoft" in vlow) and ("surface" in model.lower())
+    vendor_canonical = dm.match_vendor_for_dmi(vendor, model) or vendor
+    is_dell = (vendor_canonical == "Dell") or ("dell" in vlow)
+    is_hp = (vendor_canonical == "HP")
+    is_lenovo = (vendor_canonical == "Lenovo")
+    is_panasonic = (vendor_canonical == "Panasonic") or ("panasonic" in vlow)
+    is_surface = (vendor_canonical == "Microsoft") and ("surface" in model.lower())
     mlow = model.lower()
-    is_ws = any(k in mlow for k in ("precision", "pro max", "xeon", "workstation"))
+    is_ws = any(k in mlow for k in ("precision", "pro max", "xeon", "workstation", "zbook", "thinkstation", "thinkpad p1", "thinkpad p16"))
     wim_index, wim_edition = _resolve_wim_edition(is_ws)
     # Panasonic Toughbooks are Wipe-Only (no Windows reimage)
     default_action = "wipeonly" if is_panasonic else "reimage"
     return {
         "vendor": vendor,
+        "vendor_canonical": vendor_canonical,
         "model": model,
         "board": board,
         "serial": serial,
         "sku": sku,
         "bios_version": bios_ver,
         "is_dell": is_dell,
+        "is_hp": is_hp,
+        "is_lenovo": is_lenovo,
         "is_panasonic": is_panasonic,
         "is_surface": is_surface,
         "wim_index": wim_index,
@@ -206,22 +217,37 @@ def match_driver_pack(prof):
         label = f"{folder} (WIM)" if os.path.isfile(wim_p) else folder
         return {"folder": label, "path": use_p, "paths": paths, "source": source, "infs": infs}
 
-    # 1. Exact SystemSKU lookup in sku-index.json
+    # 1. Exact SystemSKU / HP SystemId (baseboard) / Lenovo 4-char MTM prefix lookup in sku-index.json
     sku = (prof.get("sku") or "").strip().upper()
+    board = (prof.get("board") or "").strip().upper()
+    model_u = (prof.get("model") or "").strip().upper()
     idx_path = os.path.join(DRIVERS_DIR, "sku-index.json")
-    if sku and os.path.isfile(idx_path):
+    if os.path.isfile(idx_path):
         try:
             idx = json.loads(open(idx_path, "r", encoding="utf-8-sig").read())
             skus_map = idx.get("skus") or idx
-            hit = skus_map.get(sku) or skus_map.get(sku.lower())
-            if isinstance(hit, dict) and hit.get("folder"):
-                info = _pack_info(hit["folder"], f"SKU {sku}")
-                if info:
-                    return info
+            candidates = []
+            if sku:
+                candidates.append(("SKU", sku))
+            if board and board != sku:
+                candidates.append(("Board", board))
+            # Lenovo 4-char Machine Type prefix (e.g. 21KC from model '21KC001BUS' or SKU 'LENOVO_MT_21KC_...')
+            if prof.get("is_lenovo") or "lenovo" in (prof.get("vendor") or "").lower():
+                m_mtm = re.search(r"LENOVO_MT_([A-Z0-9]{4})", sku)
+                if m_mtm:
+                    candidates.append(("Lenovo MTM", m_mtm.group(1)))
+                if len(model_u) >= 4 and re.match(r"^[0-9][A-Z0-9]{3}", model_u):
+                    candidates.append(("Lenovo MTM", model_u[:4]))
+            for kind, key in candidates:
+                hit = skus_map.get(key) or skus_map.get(key.lower())
+                if isinstance(hit, dict) and hit.get("folder"):
+                    info = _pack_info(hit["folder"], f"{kind} {key}")
+                    if info:
+                        return info
         except Exception:
             pass
 
-    # 1.5 Declarative match-rules.json (Surface Pro 7+, Surface Laptop 7, Toughbooks, SKU-less Dells)
+    # 1.5 Declarative match-rules.json (Surface, Toughbooks, HP, Lenovo, custom vendors)
     rules_path = os.path.join(DRIVERS_DIR, "match-rules.json")
     if os.path.isfile(rules_path):
         try:
@@ -232,7 +258,14 @@ def match_driver_pack(prof):
                 fld = (rule.get("folder") or "").strip()
                 if not pat or not fld:
                     continue
-                val = (prof.get("board") or "") if on == "baseboard" else (prof.get("model") or "")
+                if on == "baseboard":
+                    val = prof.get("board") or ""
+                elif on == "sku":
+                    val = prof.get("sku") or ""
+                elif on == "vendor":
+                    val = prof.get("vendor") or ""
+                else:
+                    val = prof.get("model") or ""
                 if val and fnmatch.fnmatchcase(val.lower(), pat.lower()):
                     info = _pack_info(fld, f"match-rule ({pat})")
                     if info:
@@ -240,26 +273,30 @@ def match_driver_pack(prof):
         except Exception:
             pass
 
-    # 2. Normalized model name match
+    # 2. Normalized model name match (with and without canonical vendor prefix)
     norm = re.sub(r"[^A-Za-z0-9\-\+]+", "_", (prof.get("model") or "").strip()).strip("_").lower()
+    vcanon = (prof.get("vendor_canonical") or dm.match_vendor_for_dmi(prof.get("vendor"), prof.get("model")) or "").strip()
+    norm_pref = f"{vcanon.lower()}_{norm}" if (vcanon and norm and not norm.startswith(vcanon.lower())) else ""
     if norm:
         for fn in sorted(os.listdir(DRIVERS_DIR)):
             if fn.startswith("."):
                 continue
-            if fn.lower() == norm:
+            fl = fn.lower()
+            if fl == norm or (norm_pref and fl == norm_pref):
                 info = _pack_info(fn, "model name")
                 if info:
                     return info
 
-    # 3. Scoped .generic/<Maker> + .generic/Common fallback (matches DellCleaner.ps1)
+    # 3. Scoped .generic/<Vendor> + .generic/Common fallback (works for Dell, HP, Lenovo, Surface, Panasonic, + custom vendors)
     if os.path.isdir(gen_root):
-        maker = ""
-        if prof.get("is_dell"):
-            maker = "Dell"
-        elif prof.get("is_surface"):
-            maker = "Microsoft"
-        elif prof.get("is_panasonic"):
-            maker = "Panasonic"
+        maker = vcanon
+        if not maker:
+            if prof.get("is_dell"):
+                maker = "Dell"
+            elif prof.get("is_surface"):
+                maker = "Microsoft"
+            elif prof.get("is_panasonic"):
+                maker = "Panasonic"
         paths = []
         labels = []
         infs = 0
