@@ -346,6 +346,60 @@ def git_self_update(force=False):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+_WIN_KBD_CACHE = None
+_QWERTY_KEY_BITS = (
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25,  # Q..P
+    28,                                       # Enter
+    30, 31, 32, 33, 34, 35, 36, 37, 38,      # A..L
+    44, 45, 46, 47, 48, 49, 50,              # Z..M
+    57,                                       # Space
+)
+
+
+def _has_physical_keyboard():
+    """Detect whether a real physical QWERTY keyboard is connected (Linux /proc/bus/input/devices or Windows Win32_Keyboard)."""
+    global _WIN_KBD_CACHE
+    if IS_WINDOWS:
+        if _WIN_KBD_CACHE is None:
+            try:
+                out = subprocess.check_output(
+                    ["powershell.exe", "-NoProfile", "-Command", "@(Get-CimInstance Win32_Keyboard -ErrorAction SilentlyContinue).Count"],
+                    text=True, stderr=subprocess.DEVNULL, timeout=5,
+                ).strip()
+                _WIN_KBD_CACHE = int(out or "1") > 0
+            except Exception:
+                _WIN_KBD_CACHE = True
+        return _WIN_KBD_CACHE
+    try:
+        raw = open("/proc/bus/input/devices", "r", encoding="utf-8", errors="ignore").read()
+    except OSError:
+        return True
+    for block in raw.split("\n\n"):
+        if "kbd" not in block:
+            continue
+        name = ""
+        key_hex = ""
+        for ln in block.splitlines():
+            if ln.startswith("N: Name="):
+                name = ln.split("=", 1)[1].strip().strip('"').lower()
+            elif ln.startswith("B: KEY="):
+                key_hex = ln.split("=", 1)[1].strip()
+        if not key_hex:
+            continue
+        if any(skip in name for skip in ("button", "hotkey", "privacy", "consumer control", "system control", "virtual", "uinput")):
+            continue
+        words = key_hex.split()
+        if not words:
+            continue
+        try:
+            low64 = int(words[-1], 16)
+        except ValueError:
+            continue
+        if all((low64 >> b) & 1 for b in _QWERTY_KEY_BITS):
+            return True
+    return False
+
+
 def sys_info():
     du_target = sb.IMAGE_ROOT if os.path.exists(sb.IMAGE_ROOT) else ("C:\\" if IS_WINDOWS else "/")
     du = shutil.disk_usage(du_target)
@@ -357,6 +411,7 @@ def sys_info():
     return {
         "hostname": socket.gethostname(),
         "is_windows": IS_WINDOWS,
+        "has_keyboard": _has_physical_keyboard(),
         "wsl_available": sb.wsl_available() if IS_WINDOWS else False,
         "image_root": sb.IMAGE_ROOT,
         "version": ver.VERSION,
@@ -1257,7 +1312,18 @@ function oskPress(k){
   oskTarget.value += (k==='SPACE' ? ' ' : k);
   oskTarget.dispatchEvent(new Event('input'));
 }
-document.addEventListener('focusin', e => { if(e.target && e.target.dataset && e.target.dataset.osk==='1') openOsk(e.target); });
+let hasPhysicalKeyboard = true;
+document.addEventListener('focusin', e => {
+  if(e.target && e.target.dataset && e.target.dataset.osk==='1'){
+    oskTarget = e.target;
+    if(hasPhysicalKeyboard === false) openOsk(e.target);
+  }
+});
+document.addEventListener('keydown', e => {
+  if(e.isTrusted && e.key && e.key !== 'Unidentified' && !e.key.startsWith('Audio')){
+    hasPhysicalKeyboard = true;
+  }
+});
 
 // --- DOCK WIPE ---
 let lastDockState = null;
@@ -2556,6 +2622,9 @@ let winInitDone = false;
 async function loadSys(){
   try {
     const s = await api('/api/system');
+    if (typeof s.has_keyboard === 'boolean') {
+      hasPhysicalKeyboard = s.has_keyboard;
+    }
     if (s.is_windows && !winInitDone) {
       winInitDone = true;
       const nn = document.getElementById('nav-network');

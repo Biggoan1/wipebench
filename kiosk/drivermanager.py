@@ -64,6 +64,11 @@ _FALLBACK_VENDORS = [
         "folder_prefixes": ["cf-", "cf3", "cf5", "cf2", "cf4", "fz-", "fz4", "fz5", "fzg", "fzm", "toughbook", "panasonic"],
         "catalog_type": "panasonic_html", "catalog_url": PANA_PAGE_URL, "enabled": True, "builtin": True,
     },
+    {
+        "id": "getac", "name": "Getac", "dmi_patterns": ["getac"],
+        "folder_prefixes": ["getac_", "getac-", "a140", "b300", "b360", "f110", "k120", "s410", "s510", "ux10", "v110", "x600"],
+        "catalog_type": "manual", "catalog_url": "https://support.getac.com", "enabled": True, "builtin": True,
+    },
 ]
 
 
