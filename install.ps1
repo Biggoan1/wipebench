@@ -33,16 +33,34 @@ function Say([string]$Msg, [string]$Color = 'Gray') {
     Write-Host $Msg -ForegroundColor $Color
 }
 
+function Test-PsRunnable([string]$ExePath) {
+    if (-not $ExePath -or -not (Test-Path $ExePath)) { return $false }
+    try {
+        $null = & $ExePath -NoProfile -Command 'exit 0' 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch { return $false }
+}
+
 function Get-PsHostExe {
-    # Prefer machine-wide PowerShell 7 MSI (never per-user AppData/WindowsApps MSIX, which breaks across UAC profiles)
+    # 1. Machine-wide PowerShell 7 (MSI or system ZIP in Program Files\PowerShell\7)
     $sysPwsh = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
     if (Test-Path $sysPwsh) { return $sysPwsh }
-    if ($PSVersionTable.PSEdition -eq 'Core') {
-        $p = Get-Command pwsh.exe -ErrorAction SilentlyContinue
-        if ($p -and $p.Source -and ($p.Source -notlike '*\AppData\*') -and ($p.Source -notlike '*\WindowsApps\*')) {
-            return $p.Source
-        }
-    }
+    # 2. Current user's PowerShell 7 (supports PowerShell 7.7+ MSIX App Execution Alias)
+    $pw = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+    if ($pw -and $pw.Source -and (Test-PsRunnable $pw.Source)) { return $pw.Source }
+    $alias = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe'
+    if (Test-PsRunnable $alias) { return $alias }
+    # 3. Built-in Windows PowerShell 5.1 fallback
+    $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path $winPs) { return $winPs }
+    return 'powershell.exe'
+}
+
+function Get-PublicShortcutPsExe {
+    # Public Desktop shortcuts must never point into a specific user's AppData\WindowsApps folder.
+    # If only MSIX pwsh is installed, launch powershell.exe which Start-WipeBenchKiosk.ps1 upgrades to pwsh.exe for the active user.
+    $sysPwsh = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+    if (Test-Path $sysPwsh) { return $sysPwsh }
     $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     if (Test-Path $winPs) { return $winPs }
     return 'powershell.exe'
@@ -69,16 +87,17 @@ Say "======================================================================" Cya
 Say "   WIPEBENCH 3.0 WINDOWS INSTALLER (PowerShell $($PSVersionTable.PSVersion))" Cyan
 Say "======================================================================" Cyan
 
-# 1. Self-elevate cleanly (supports both file execution and 'irm ... | iex' piped execution)
-if (-not $NoElevate -and -not (Test-IsAdmin)) {
-    $psExe = Get-PsHostExe
+# 1. Self-elevate cleanly AND prefer PowerShell 7 (pwsh.exe) if available (supports file and 'irm ... | iex' execution)
+$psExe = Get-PsHostExe
+$wantPwshHandoff = ($PSVersionTable.PSEdition -ne 'Core') -and ($psExe -like '*pwsh.exe')
+$needElevate = (-not $NoElevate) -and (-not (Test-IsAdmin))
+if ($needElevate -or $wantPwshHandoff) {
     $scriptFile = $PSCommandPath
     if (-not $scriptFile -or -not (Test-Path $scriptFile)) {
         $scriptFile = Join-Path $env:TEMP "wipebench-install.ps1"
-        Say "Downloading installer script for elevated launch..." Yellow
+        Say "Downloading installer script for $(Split-Path $psExe -Leaf) launch..." Yellow
         Invoke-WebDownload -Uri $RawSelf -OutFile $scriptFile
     }
-    Say "Requesting Administrator elevation via $(Split-Path $psExe -Leaf)..." Yellow
     $argList = @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$scriptFile`"",
         '-InstallDir', "`"$InstallDir`"",
@@ -86,7 +105,16 @@ if (-not $NoElevate -and -not (Test-IsAdmin)) {
         '-Branch', "`"$Branch`""
     )
     if ($NoLaunch) { $argList += '-NoLaunch' }
-    Start-Process -FilePath $psExe -Verb RunAs -ArgumentList $argList
+    if ($needElevate) {
+        Say "Requesting Administrator elevation via $(Split-Path $psExe -Leaf)..." Yellow
+        Start-Process -FilePath $psExe -Verb RunAs -ArgumentList $argList
+    } else {
+        Say "Switching to PowerShell 7 ($psExe)..." Cyan
+        $rawArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptFile,
+                     '-InstallDir', $InstallDir, '-ImageRoot', $ImageRoot, '-Branch', $Branch)
+        if ($NoLaunch) { $rawArgs += '-NoLaunch' }
+        & $psExe @rawArgs
+    }
     return
 }
 
@@ -138,7 +166,7 @@ try {
         $desktop = [Environment]::GetFolderPath('Desktop')
     }
     $lnkPath = Join-Path $desktop "WipeBench Kiosk.lnk"
-    $shortcutPs = Get-PsHostExe
+    $shortcutPs = Get-PublicShortcutPsExe
     $wsh = New-Object -ComObject WScript.Shell
     $sc = $wsh.CreateShortcut($lnkPath)
     $sc.TargetPath = $shortcutPs
