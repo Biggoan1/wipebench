@@ -187,7 +187,7 @@ def _clean_win_key(k):
     return s[:29]
 
 
-def _build_install_apps_ps1(winget_ids, ssh_pubkey, custom_ps, product_keys=None, install_openssh=False):
+def _build_install_apps_ps1(winget_ids, ssh_pubkey, custom_ps, product_keys=None, install_openssh=False, install_pwsh7=False):
     ids = [re.sub(r"[^A-Za-z0-9.\-+_]", "", _ascii(x)) for x in (winget_ids or []) if x]
     ids = list(dict.fromkeys([x for x in ids if x]))
     pub_lines = [ln.strip() for ln in _ascii(ssh_pubkey).replace("\r\n", "\n").splitlines() if ln.strip()]
@@ -249,6 +249,43 @@ def _build_install_apps_ps1(winget_ids, ssh_pubkey, custom_ps, product_keys=None
             "  }",
             "} else {",
             "  Log 'winget not available yet; skipping winget installs.'",
+            "}",
+        ]
+    if install_pwsh7:
+        lines += [
+            "# Install PowerShell 7 system-wide via official x64 MSI (machine scope, not per-user/MSIX)",
+            "Log 'Installing PowerShell 7 (System MSI)...'",
+            "try {",
+            "  $PwshExe = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'",
+            "  if (Test-Path $PwshExe) {",
+            "    Log ('PowerShell 7 already installed at ' + $PwshExe)",
+            "  } else {",
+            "    $MsiDone = $false",
+            "    try {",
+            "      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
+            "      $Rel = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/PowerShell/releases/latest' -TimeoutSec 20",
+            "      $Asset = $Rel.assets | Where-Object { $_.name -like 'PowerShell-*-win-x64.msi' } | Select-Object -First 1",
+            "      if ($Asset -and $Asset.browser_download_url) {",
+            "        $TmpMsi = 'C:\\Windows\\Temp\\PowerShell7-win-x64.msi'",
+            "        Log ('Downloading ' + $Asset.name + '...')",
+            "        Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $TmpMsi -UseBasicParsing -TimeoutSec 180",
+            "        $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $TmpMsi, '/qn', '/norestart', 'ADD_EXPLORER_CONTEXT_MENU_OPENPOWERSHELL=1', 'ADD_FILE_CONTEXT_MENU_RUNPOWERSHELL=1', 'ENABLE_PSREMOTING=1', 'REGISTER_MANIFEST=1', 'USE_MU=1', 'ENABLE_MU=1') -Wait -PassThru",
+            "        Remove-Item $TmpMsi -Force -ErrorAction SilentlyContinue",
+            "        if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) { $MsiDone = $true; Log ('Installed PowerShell 7 MSI (exit ' + $p.ExitCode + ').') }",
+            "        else { Log ('PowerShell 7 MSI exit code: ' + $p.ExitCode) }",
+            "      }",
+            "    } catch {",
+            "      Log ('GitHub MSI install failed, trying winget machine scope: ' + $_.Exception.Message)",
+            "    }",
+            "    if (-not $MsiDone) {",
+            "      $Wg = Get-Command winget -ErrorAction SilentlyContinue",
+            "      if ($Wg) {",
+            "        & winget install --id Microsoft.PowerShell --source winget --scope machine --exact --silent --accept-package-agreements --accept-source-agreements 2>&1 | Tee-Object -FilePath $Log -Append | Out-Null",
+            "      }",
+            "    }",
+            "  }",
+            "} catch {",
+            "  Log ('PowerShell 7 install error: ' + $_.Exception.Message)",
             "}",
         ]
     if do_ssh:
@@ -353,6 +390,7 @@ def _build_unattend_xml(cfg):
     has_bootstrap = bool(
         _ascii(cfg.get("script_url")).strip()
         or cfg.get("winget_apps")
+        or bool(cfg.get("install_pwsh7"))
         or bool(cfg.get("install_openssh"))
         or _ascii(cfg.get("ssh_pubkey")).strip()
         or _ascii(cfg.get("custom_ps")).strip()
@@ -613,6 +651,7 @@ def _parse_legacy_archive_texts(texts, payload_id="default", preserved_extras=No
         "local_pass": "",
         "computer_name": "",
         "timezone": "Eastern Standard Time",
+        "install_pwsh7": False,
         "install_openssh": False,
         "ssh_pubkey": "",
         "product_keys": {"pro": "", "pro_ws": "", "home": "", "enterprise": "", "education": ""},
@@ -723,6 +762,8 @@ def _parse_legacy_archive_texts(texts, payload_id="default", preserved_extras=No
 
         if re.search(r"(Win32-OpenSSH|OpenSSH\.Server|install-sshd\.ps1|Set-Service[^\r\n]*sshd)", apps_txt, re.I):
             meta["install_openssh"] = True
+        if re.search(r"(PowerShell-.*-win-x64\.msi|Microsoft\.PowerShell|Program Files\\PowerShell\\7)", apps_txt, re.I):
+            meta["install_pwsh7"] = True
 
         ssh_keys = []
         for k in re.findall(r"(ssh-(?:ed25519|rsa|ecdsa-sha2-nistp\d+)\s+[A-Za-z0-9+/=]{24,}(?:\s+[A-Za-z0-9._@+\-]+)?)", apps_txt):
@@ -796,6 +837,7 @@ def build_encrypted_payload(
     extra_raw = _ascii(cfg.get("extra_winget_apps") or "")
     extra_apps = [x.strip() for x in re.split(r"[\s,;]+", extra_raw) if x.strip()]
     winget_apps = list(dict.fromkeys([str(x).strip() for x in (cfg.get("winget_apps") or []) if str(x).strip()] + extra_apps))
+    install_pwsh7 = bool(cfg.get("install_pwsh7", False))
     install_openssh = bool(cfg.get("install_openssh", False))
     ssh_pubkey = _ascii(cfg.get("ssh_pubkey") or "").strip()
     custom_ps = _ascii(cfg.get("custom_ps") or "")
@@ -829,6 +871,7 @@ def build_encrypted_payload(
             "local_pass": _ascii(cfg.get("local_pass") or ""),
             "computer_name": _ascii(cfg.get("computer_name") or "").strip(),
             "timezone": _ascii(cfg.get("timezone") or "Eastern Standard Time").strip(),
+            "install_pwsh7": install_pwsh7,
             "install_openssh": install_openssh or bool(ssh_pubkey),
             "ssh_pubkey": ssh_pubkey,
             "product_keys": product_keys,
@@ -856,6 +899,7 @@ def build_encrypted_payload(
                     _build_install_apps_ps1(
                         winget_apps, ssh_pubkey, custom_ps,
                         product_keys=product_keys, install_openssh=install_openssh,
+                        install_pwsh7=install_pwsh7,
                     ).encode("ascii"),
                 )
                 _add_bytes_to_tar(out_tf, f"{ARCHIVE_FOLDER}/Stage-Provisioning.ps1", _build_stage_provisioning_ps1().encode("ascii"))
@@ -903,6 +947,7 @@ def build_encrypted_payload(
             "wifi_ssid": wifi_ssid,
             "script_url": script_url,
             "winget_count": len(winget_apps),
+            "install_pwsh7": meta["install_pwsh7"],
             "install_openssh": meta["install_openssh"],
             "preserved_files": preserved_files,
             "preserved_mb": round(preserved_bytes / (1024.0 * 1024.0), 1),

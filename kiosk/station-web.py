@@ -1067,6 +1067,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Tailscale.Tailscale"> Tailscale</label>
         <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="AdamGell.CMTraceOpen"> CMTrace Open</label>
         <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" id="cb-wg-openssh" onchange="document.getElementById('cb-install-ssh').checked=this.checked"> OpenSSH Server</label>
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" id="cb-install-pwsh7"> PowerShell 7 (System)</label>
       </div>
       <input type="text" id="cb-wg-extra" data-osk="1" placeholder="Additional Winget Package IDs (comma-separated, e.g. WireGuard.WireGuard, Mozilla.Firefox)" style="width:100%;margin-top:6px">
     </div>
@@ -1776,6 +1777,8 @@ async function loadExistingCustom(){
     document.getElementById('cb-install-ssh').checked = sshOn;
     const qSsh = document.getElementById('cb-wg-openssh');
     if (qSsh) qSsh.checked = sshOn;
+    const pw7 = document.getElementById('cb-install-pwsh7');
+    if (pw7) pw7.checked = !!m.install_pwsh7;
     document.getElementById('cb-ssh-pub').value = m.ssh_pubkey || '';
     const pk = m.product_keys || {};
     document.getElementById('cb-key-pro').value = pk.pro || '';
@@ -1833,6 +1836,7 @@ async function saveCustomPayload(){
     computer_name: document.getElementById('cb-cname').value.trim(),
     timezone: document.getElementById('cb-tz').value,
     skip_oobe: document.getElementById('cb-skip-oobe').checked,
+    install_pwsh7: !!(document.getElementById('cb-install-pwsh7') && document.getElementById('cb-install-pwsh7').checked),
     install_openssh: document.getElementById('cb-install-ssh').checked,
     ssh_pubkey: document.getElementById('cb-ssh-pub').value.trim(),
     product_keys: {
