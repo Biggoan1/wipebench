@@ -761,6 +761,7 @@ def list_variants():
         "has_custom": len(custom_list) > 0,
         "custom_encrypted": cust_kind == "encrypted",
         "custom_payloads": custom_list,
+        "brand_profiles": br.list_profiles(),
     }
 
 
@@ -802,22 +803,25 @@ def _stage_efi_boot(mnt1, mf, log_cb=None):
         log_cb("Pure-GRUB UEFI boot tree (EFI/Boot + boot/grub, zero WinPE) staged on P1.")
 
 
-def _stage_branding(mnt3, apply_brand=False, log_cb=None):
-    """Copy Kiosk organization branding to P3/Branding/ when opted in."""
-    if not apply_brand:
+def _stage_branding(mnt3, apply_brand=False, brand_profile="", log_cb=None):
+    """Copy selected organization branding profile to P3/Branding/ (None = leave stick generic)."""
+    pid = (brand_profile or "").strip() or ("active" if apply_brand else "")
+    if not pid or pid.lower() in ("none", "generic"):
         return False
-    b = br.load_brand()
-    if not b.get("is_branded"):
+    pdir = br.get_profile_dir(pid)
+    if not pdir:
         if log_cb:
-            log_cb("Apply Organization Branding checked, but Kiosk is currently generic — skipping.")
+            log_cb(f"Branding profile '{pid}' not found or generic — skipping.")
         return False
     dst = os.path.join(mnt3, "Branding")
     os.makedirs(dst, exist_ok=True)
-    for p in (br.BRAND_JSON, br.BRAND_LOGO, br.BRAND_LOGO_META):
+    for fn in ("brand.json", "logo.png", "logo.mime"):
+        p = os.path.join(pdir, fn)
         if os.path.isfile(p):
-            shutil.copy2(p, os.path.join(dst, os.path.basename(p)))
+            shutil.copy2(p, os.path.join(dst, fn))
+    cfg = br._load_dir(pdir)
     if log_cb:
-        log_cb(f"Organization branding ({b.get('org_name') or 'custom logo/accent'}) staged to P3/Branding/.")
+        log_cb(f"Organization branding '{cfg.get('org_name') or pid}' staged to P3/Branding/.")
     return True
 
 
@@ -986,7 +990,7 @@ def _copy_tree(src, dst, excludes=None, delete=False, log_cb=None, progress_cb=N
 
 
 def build_stick(dev, variant="standard", drivers_mode="full", include_custom=False,
-                custom_payload="", custom_passphrase="", skip_payload=False, apply_brand=False, log_cb=None, progress_cb=None):
+                custom_payload="", custom_passphrase="", skip_payload=False, apply_brand=False, brand_profile="", log_cb=None, progress_cb=None):
     """Partition, format, flash Linux image, copy pure-GRUB EFI & payload onto a USB stick."""
     t0 = time.time()
     def log(msg):
@@ -998,6 +1002,7 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
 
     use_custom = bool(custom_payload) or bool(include_custom)
     cp_id = custom_payload or ("default" if include_custom else "")
+    bp_id = (brand_profile or "").strip() or ("active" if apply_brand else "")
 
     if IS_WINDOWS:
         dnum = _win_disk_num(dev)
@@ -1019,10 +1024,10 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
                 args += ["-CustomPayloadFile", cpath]
             if custom_passphrase:
                 env_extra["WB_CUSTOM_PASS"] = custom_passphrase
-        if apply_brand:
-            b = br.load_brand()
-            if b.get("is_branded"):
-                args += ["-ApplyBrand", "-BrandDir", br.BRAND_DIR]
+        if bp_id:
+            bdir = br.get_profile_dir(bp_id)
+            if bdir:
+                args += ["-ApplyBrand", "-BrandDir", bdir]
         prog(5, f"Launching Build-WipeBenchUSB.ps1 on Disk {dnum}…")
         _run_win_build_ps1(args, env_extra=env_extra, log_cb=log, progress_cb=prog)
         elapsed = round(time.time() - t0, 1)
@@ -1155,8 +1160,8 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
                 prog(92, f"Staging Custom Payload ({cp_id})")
                 _stage_custom_payload(pay_dir, mnt3, passphrase=custom_passphrase, payload_id=cp_id, log_cb=log)
 
-        if apply_brand:
-            _stage_branding(mnt3, apply_brand=True, log_cb=log)
+        if bp_id:
+            _stage_branding(mnt3, brand_profile=bp_id, log_cb=log)
 
         _write_lock(mnt3, "payload", mf, variant, drivers_mode, skip_payload, use_custom)
         prog(96, "Syncing and unmounting partitions")
@@ -1253,7 +1258,7 @@ def sync_drivers_to_stick(dev, drivers_mode="full", log_cb=None, progress_cb=Non
 
 
 def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=False, include_kiosk=True,
-                  include_custom=False, custom_payload="", custom_passphrase="", force_p2=False, apply_brand=False, log_cb=None, progress_cb=None):
+                  include_custom=False, custom_payload="", custom_passphrase="", force_p2=False, apply_brand=False, brand_profile="", log_cb=None, progress_cb=None):
     """Upgrade an existing WipeBench USB stick in-place (P1 EFI/GRUB + P2 Linux + P3 Tools/Kiosk/Drivers) while preserving Evidence/."""
     t0 = time.time()
     def log(msg):
@@ -1265,6 +1270,7 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
 
     use_custom = bool(custom_payload) or bool(include_custom)
     cp_id = custom_payload or ("default" if include_custom else "")
+    bp_id = (brand_profile or "").strip() or ("active" if apply_brand else "")
 
     if IS_WINDOWS:
         dnum = _win_disk_num(dev)
@@ -1288,10 +1294,10 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
                 args += ["-CustomPayloadFile", cpath]
             if custom_passphrase:
                 env_extra["WB_CUSTOM_PASS"] = custom_passphrase
-        if apply_brand:
-            b = br.load_brand()
-            if b.get("is_branded"):
-                args += ["-ApplyBrand", "-BrandDir", br.BRAND_DIR]
+        if bp_id:
+            bdir = br.get_profile_dir(bp_id)
+            if bdir:
+                args += ["-ApplyBrand", "-BrandDir", bdir]
         prog(5, f"Upgrading WipeBench stick on Disk {dnum}…")
         _run_win_build_ps1(args, env_extra=env_extra, log_cb=log, progress_cb=prog)
         elapsed = round(time.time() - t0, 1)
@@ -1446,8 +1452,8 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
             prog(94, f"Staging Custom Payload ({cp_id})")
             _stage_custom_payload(pay_dir, mnt3, passphrase=custom_passphrase, payload_id=cp_id, log_cb=log)
 
-        if apply_brand:
-            _stage_branding(mnt3, apply_brand=True, log_cb=log)
+        if bp_id:
+            _stage_branding(mnt3, brand_profile=bp_id, log_cb=log)
 
         _write_lock(mnt3, "payload", mf, variant, drivers_mode, False, use_custom)
         prog(96, "Syncing and unmounting")
