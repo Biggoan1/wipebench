@@ -1711,6 +1711,10 @@ function populateCustomPayloadSelects(){
     onCbEditPick();
   }
 }
+let _cbUnlockedId = '';
+let _cbUnlockedPass = '';
+let _cbPreservedExtras = [];
+
 function onCbEditPick(){
   const esel = document.getElementById('cb-edit-select');
   const pid = esel ? esel.value : '';
@@ -1718,8 +1722,12 @@ function onCbEditPick(){
   const bd = document.getElementById('cb-btn-del');
   if (bl) bl.disabled = !pid;
   if (bd) bd.disabled = !pid;
+  if (!pid) { _cbUnlockedId = ''; _cbUnlockedPass = ''; _cbPreservedExtras = []; }
 }
 function openCustomBuilder(){
+  _cbUnlockedId = '';
+  _cbUnlockedPass = '';
+  _cbPreservedExtras = [];
   document.getElementById('cb-msg').innerHTML = '';
   document.getElementById('cb-enc-p1').value = '';
   document.getElementById('cb-enc-p2').value = '';
@@ -1734,6 +1742,9 @@ function openCustomBuilder(){
   loadCustomUsbList();
 }
 function closeCustomBuilder(){
+  _cbUnlockedId = '';
+  _cbUnlockedPass = '';
+  _cbPreservedExtras = [];
   document.getElementById('custom-builder-modal').style.display = 'none';
   document.getElementById('cb-enc-p1').value = '';
   document.getElementById('cb-enc-p2').value = '';
@@ -1743,10 +1754,13 @@ async function loadExistingCustom(){
   const pw = await promptCustomPassphrase(pid);
   if (pw === null) return;
   const msg = document.getElementById('cb-msg');
-  msg.innerHTML = '<span class="badge amber">Loading sealed payload settings…</span>';
+  msg.innerHTML = '<span class="badge amber">Unlocking &amp; reading sealed payload (large driver archives may take a few seconds)…</span>';
   try {
     const r = await api('/api/custom/load', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({passphrase: pw, payload_id: pid})});
     const m = r.meta || {};
+    _cbUnlockedId = pid;
+    _cbUnlockedPass = pw;
+    _cbPreservedExtras = r.preserved_extras || m.preserved_extras || [];
     document.getElementById('cb-name').value = m.payload_name || (pid === 'default' ? 'Default' : pid);
     document.getElementById('cb-wifi-ssid').value = m.wifi_ssid || '';
     document.getElementById('cb-wifi-pass').value = m.wifi_pass || '';
@@ -1772,7 +1786,11 @@ async function loadExistingCustom(){
     document.getElementById('cb-wg-extra').value = m.extra_winget_apps || extras.join(', ');
     document.getElementById('cb-enc-p1').value = pw;
     document.getElementById('cb-enc-p2').value = pw;
-    msg.innerHTML = `<span class="badge green">Loaded "${esc(document.getElementById('cb-name').value)}". Edit and click Encrypt &amp; Save to update (or change Payload Name to save a copy).</span>`;
+    const extraTxt = _cbPreservedExtras.length
+      ? ` · Preserving extra files on save: ${_cbPreservedExtras.map(e => `${e.name} (${e.mb} MB)`).join(', ')}`
+      : '';
+    const modeLbl = r.imported_legacy ? 'Imported existing CustomJohn archive' : 'Loaded';
+    msg.innerHTML = `<span class="badge green">${modeLbl} "${esc(document.getElementById('cb-name').value)}"${esc(extraTxt)}. Edit &amp; click Encrypt &amp; Save to update.</span>`;
   } catch(e) {
     msg.innerHTML = `<span class="badge amber">${esc(e.message)}</span>`;
   }
@@ -1820,15 +1838,32 @@ async function saveCustomPayload(){
       education: document.getElementById('cb-key-edu').value.trim(),
     },
     custom_ps: document.getElementById('cb-custom-ps').value,
+    preserved_extras: _cbPreservedExtras,
   };
   const targetSlug = payload_name.toLowerCase().replace(/[^a-z0-9\-_]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
   const exists = customPayloads.some(p => p.id === (targetSlug === 'default' || targetSlug === 'custompayload' ? 'default' : targetSlug));
   if (exists && !confirm(`Overwrite existing encrypted custom payload "${payload_name}"?`)) return;
   btn.disabled = true;
-  msg.innerHTML = '<span class="badge amber">Encrypting custom payload (AES-256)…</span>';
+  msg.innerHTML = _cbPreservedExtras.length
+    ? '<span class="badge amber">Encrypting &amp; preserving extra files (AES-256 — large archives may take a moment)…</span>'
+    : '<span class="badge amber">Encrypting custom payload (AES-256)…</span>';
   try {
-    const r = await api('/api/custom/build', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({cfg, passphrase: p1, payload_name})});
-    msg.innerHTML = `<span class="badge green">Sealed "${esc(r.payload_name)}" (${r.size_kb} KB) — available in Tab 2 Custom Payload dropdown!</span>`;
+    const r = await api('/api/custom/build', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        cfg,
+        passphrase: p1,
+        payload_name,
+        preserve_from_id: _cbUnlockedId,
+        preserve_passphrase: _cbUnlockedPass,
+      }),
+    });
+    const szLbl = (r.size_mb && r.size_mb >= 1) ? `${r.size_mb} MB` : `${r.size_kb} KB`;
+    const presLbl = r.preserved_files ? ` · preserved ${r.preserved_files} extra file(s) (${r.preserved_mb} MB)` : '';
+    msg.innerHTML = `<span class="badge green">Sealed "${esc(r.payload_name)}" (${szLbl}${presLbl}) — available in Tab 2 Custom Payload dropdown!</span>`;
+    _cbUnlockedId = r.payload_id || _cbUnlockedId;
+    _cbUnlockedPass = p1;
     await loadSys();
     populateCustomPayloadSelects();
     setTimeout(() => { btn.disabled = false; }, 600);
@@ -3026,6 +3061,8 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("passphrase", ""),
                     payload_name=body.get("payload_name", ""),
                     delete_plaintext=bool(body.get("delete_plaintext", False)),
+                    preserve_from_id=body.get("preserve_from_id", ""),
+                    preserve_passphrase=body.get("preserve_passphrase", ""),
                 ))
             if p == "/api/custom/load":
                 return self._json(200, cp.load_encrypted_payload_meta(
