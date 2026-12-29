@@ -13,6 +13,8 @@
 !kiosk/systemd/*.service
 !linux/packages.txt
 !linux/skel/**
+!hardware/**
+!LICENSE
 !*.md
 !.gitignore
 !.gitattributes

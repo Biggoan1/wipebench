@@ -27,8 +27,9 @@ WipeBench 3.0 turns any USB NVMe/SSD into a self-contained field wipe & reimage 
 - **Built-In Organization Branding (`P3/Branding/`):**
   - Customize organization name, app title, policy label, accent color, and logo in **Tab 5 → Organization Branding**.
   - Keeps `linux-part.img` 100% generic; branding rides on `WIPEBENCHNTFS\Branding\` when you check **Apply Organization Branding**.
-- **AES-256 Custom Payload Builder:**
-  - Create passphrase-protected `CustomPayload.tar.gz.enc` (OpenSSL AES-256-CBC PBKDF2-SHA256 200k) with Wi-Fi XML, Unattend OOBE, local user, optional SSH key, Windows product keys, winget apps, and remote bootstrap script — decrypted directly onto the USB stick with zero plaintext on the builder host.
+- **Multi-Payload AES-256 Custom Payload Builder:**
+  - Create, unlock/edit, and manage **multiple named** AES-256-CBC (PBKDF2-SHA256 200k) encrypted provisioning payloads (`CustomPayload.tar.gz.enc` + `CustomPayloads/<name>.tar.gz.enc`) and pick any of them from the **Custom Payload** dropdown on Tab 2.
+  - Configure Winget apps (quick checkboxes + arbitrary Winget package IDs), **OpenSSH Server (`sshd`)** + multi-key **Fleet SSH Public Keys**, Wi-Fi XML, Windows edition activation keys, local admin user, Unattend OOBE, and remote bootstrap scripts — decrypted directly onto the USB stick with zero plaintext on the builder host.
 
 ---
 
@@ -98,9 +99,23 @@ linux/
 
 ---
 
+## Recommended Hardware & Accessories
+
+Hardware tested and used in daily WipeBench operations:
+
+- **M.2 NVMe & SATA USB Dock (`xiaobi Bi-MS02`, JMicron bridge):** [Amazon (B0FR46D1R2)](https://www.amazon.com/dp/B0FR46D1R2) — Supported natively by **Tab 1: Dock Wipe** for NVMe Sanitize/Format and SATA Sanitize/nwipe erasure.
+- **M.2 SATA (NGFF) to SATA III Adapter:** [Amazon (B07R6KNR4H)](https://www.amazon.com/dp/B07R6KNR4H) — Handy for wiping or formatting Dell BOSS / M.2 SATA drives through standard SATA docks.
+- **3D-Printed Tool-Free M.2 SATA Slide-Over Clip:** [hardware/3d-prints/m2-sata-clip/slide-over-clip.stl](hardware/3d-prints/m2-sata-clip/slide-over-clip.stl) (source: [m2_sata_clip.scad](hardware/3d-prints/m2-sata-clip/m2_sata_clip.scad)) — Support-free 1-piece slide-over retainer clip for the `B07R6KNR4H` M.2 SATA adapter so you can swap M.2 2280 SATA drives cleanly without tiny M2 screws.
+
+---
+
 ## Security & Public Hygiene
 
-This repository is **source-only** and contains **zero organization branding, zero credentials, zero SSH keys, zero commercial software licenses, and zero binary images**. Run `bash tools/check-no-secrets.sh` before publishing any branch or release.
+This repository is **source-only** and contains **zero organization branding, zero credentials, zero SSH keys, zero commercial software licenses, and zero binary OS images**. Run `bash tools/check-no-secrets.sh` before publishing any branch or release.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
 
 See also:
 - [HOW-TO-WipeBench.md](HOW-TO-WipeBench.md) — Field operator quick-reference (copied onto every stick)

@@ -36,6 +36,7 @@ param(
     [switch]$SkipDrivers,
     [switch]$GenericDriversOnly,
     [switch]$IncludeCustom,
+    [string]$CustomPayloadFile = "",
     [string]$CustomFolder = "CustomJohn",
     [string]$CustomPassphrase = "",
     [switch]$ApplyBrand,
@@ -378,7 +379,11 @@ if ([string]::IsNullOrEmpty($resolvedCustomPass) -and -not [string]::IsNullOrEmp
     $resolvedCustomPass = $env:WB_CUSTOM_PASS
 }
 if ($IncludeCustom -and -not $SkipPayload) {
-    $customEncPath = Find-CustomEncArchive -PayDir $payDir
+    if ($CustomPayloadFile -and (Test-Path $CustomPayloadFile)) {
+        $customEncPath = $CustomPayloadFile
+    } else {
+        $customEncPath = Find-CustomEncArchive -PayDir $payDir
+    }
     if ($customEncPath) {
         if ([string]::IsNullOrEmpty($resolvedCustomPass)) {
             $sec = Read-Host "Enter passphrase for $(Split-Path $customEncPath -Leaf)" -AsSecureString
