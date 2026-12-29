@@ -9,7 +9,8 @@ Zero plaintext is ever written to the Kiosk SSD (built in RAM/tmp, encrypted, ve
 Archive root folder is `CustomJohn/` for full backward compatibility with both legacy WinPE
 `DellCleaner.ps1` and WipeBench 2.0 pure-Linux `winreimage.py`.
 """
-import json, os, re, shutil, subprocess, sys, tempfile
+import io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from xml.sax.saxutils import escape as xml_esc
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -443,8 +444,327 @@ def _build_unattend_xml(cfg):
     )
 
 
-def build_encrypted_payload(cfg, passphrase, payload_name="", out_path=None, delete_plaintext=False, pay_dir=PAYLOAD_DIR):
-    """Build custom provisioning payload in a temp dir, AES-256 encrypt to out_path, verify, and wipe temp dir."""
+_MANAGED_FILES_LOWER = {
+    "payload-meta.json",
+    "bootstrap.ps1",
+    "install-apps.ps1",
+    "stage-provisioning.ps1",
+    "unattend.xml",
+    "autounattend.xml",
+    "scripts/bootstrap.ps1",
+    "scripts/install-apps.ps1",
+}
+
+
+def _rel_in_archive(member_name):
+    """Strip leading ./ and top-level CustomJohn/ (or Custom*/) folder from a tar member path."""
+    s = (member_name or "").replace("\\", "/").lstrip("/")
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.rstrip("/")
+    if not s:
+        return ""
+    parts = s.split("/", 1)
+    if parts[0].lower() in ("customjohn", "custompayload", "custom"):
+        return parts[1] if len(parts) > 1 else ""
+    return s
+
+
+def _is_managed_rel(rel_path):
+    r = (rel_path or "").strip("/").lower()
+    if not r:
+        return True
+    if r in _MANAGED_FILES_LOWER:
+        return True
+    if r == "wifi" or (r.startswith("wifi/") and r.endswith(".xml")):
+        return True
+    return False
+
+
+@contextmanager
+def _open_decrypted_stream(enc_path, passphrase):
+    """Stream-decrypt an OpenSSL AES-256-CBC (PBKDF2-SHA256 200k) file without writing plaintext to disk."""
+    openssl = shutil.which("openssl") or ("/usr/bin/openssl" if not IS_WINDOWS else None)
+    env = os.environ.copy()
+    env["WB_CUSTOM_PASS"] = passphrase or ""
+    if openssl and os.path.isfile(openssl):
+        proc = subprocess.Popen(
+            [openssl, "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-pass", "env:WB_CUSTOM_PASS", "-in", enc_path],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+        )
+    elif IS_WINDOWS:
+        env["WB_DEC_IN"] = enc_path
+        ps_dec = (
+            "$ErrorActionPreference='Stop';"
+            "$fs=[IO.File]::OpenRead($env:WB_DEC_IN);"
+            "$hdr=New-Object byte[] 16; if($fs.Read($hdr,0,16) -ne 16){ throw 'Truncated' };"
+            "$salt=New-Object byte[] 8; [Array]::Copy($hdr,8,$salt,0,8);"
+            "$kdf=New-Object Security.Cryptography.Rfc2898DeriveBytes([Text.Encoding]::UTF8.GetBytes($env:WB_CUSTOM_PASS),$salt,200000,[Security.Cryptography.HashAlgorithmName]::SHA256);"
+            "$kiv=$kdf.GetBytes(48); $kdf.Dispose();"
+            "$aes=[Security.Cryptography.Aes]::Create(); $aes.Mode=[Security.Cryptography.CipherMode]::CBC; $aes.Padding=[Security.Cryptography.PaddingMode]::PKCS7;"
+            "$k=New-Object byte[] 32; $iv=New-Object byte[] 16; [Array]::Copy($kiv,0,$k,0,32); [Array]::Copy($kiv,32,$iv,0,16);"
+            "$aes.Key=$k; $aes.IV=$iv;"
+            "$cs=New-Object Security.Cryptography.CryptoStream($fs,$aes.CreateDecryptor(),[Security.Cryptography.CryptoStreamMode]::Read);"
+            "$out=[Console]::OpenStandardOutput();"
+            "try { $cs.CopyTo($out); $out.Flush() } finally { $cs.Dispose(); $fs.Dispose(); $aes.Dispose() }"
+        )
+        proc = subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-Command", ps_dec],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+        )
+    else:
+        raise RuntimeError("openssl binary not found")
+    try:
+        yield proc.stdout
+    finally:
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+@contextmanager
+def _open_encrypted_sink(out_path, passphrase):
+    """Stream-encrypt stdin into an OpenSSL AES-256-CBC (PBKDF2-SHA256 200k) file with zero plaintext on disk."""
+    openssl = shutil.which("openssl") or ("/usr/bin/openssl" if not IS_WINDOWS else None)
+    env = os.environ.copy()
+    env["WB_CUSTOM_PASS"] = passphrase or ""
+    if openssl and os.path.isfile(openssl):
+        proc = subprocess.Popen(
+            [openssl, "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-salt", "-pass", "env:WB_CUSTOM_PASS", "-out", out_path],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        )
+    elif IS_WINDOWS:
+        env["WB_ENC_OUT"] = out_path
+        ps_enc = (
+            "$ErrorActionPreference='Stop';"
+            "$pw=[Text.Encoding]::UTF8.GetBytes($env:WB_CUSTOM_PASS);"
+            "$salt=New-Object byte[] 8; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($salt);"
+            "$kdf=New-Object Security.Cryptography.Rfc2898DeriveBytes($pw,$salt,200000,[Security.Cryptography.HashAlgorithmName]::SHA256);"
+            "$kiv=$kdf.GetBytes(48); $kdf.Dispose();"
+            "$aes=[Security.Cryptography.Aes]::Create(); $aes.Mode=[Security.Cryptography.CipherMode]::CBC; $aes.Padding=[Security.Cryptography.PaddingMode]::PKCS7;"
+            "$k=New-Object byte[] 32; $iv=New-Object byte[] 16; [Array]::Copy($kiv,0,$k,0,32); [Array]::Copy($kiv,32,$iv,0,16);"
+            "$aes.Key=$k; $aes.IV=$iv;"
+            "$out=[IO.File]::Create($env:WB_ENC_OUT);"
+            "try { $hdr=[Text.Encoding]::ASCII.GetBytes('Salted__'); $out.Write($hdr,0,8); $out.Write($salt,0,8);"
+            "$cs=New-Object Security.Cryptography.CryptoStream($out,$aes.CreateEncryptor(),[Security.Cryptography.CryptoStreamMode]::Write);"
+            "$in=[Console]::OpenStandardInput(); $in.CopyTo($cs);"
+            "$cs.FlushFinalBlock(); $cs.Dispose() } finally { $out.Dispose(); $aes.Dispose() }"
+        )
+        proc = subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-Command", ps_enc],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        )
+    else:
+        raise RuntimeError("openssl binary not found")
+    try:
+        yield proc.stdin
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
+        err = proc.stderr.read() if proc.stderr else b""
+        if proc.stdout:
+            proc.stdout.read()
+        proc.wait()
+        if proc.returncode != 0:
+            raise RuntimeError(f"Encryption failed: {(err or b'').decode('utf-8', 'replace').strip()[:160]}")
+    except Exception:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        raise
+
+
+def _xml_local(tag):
+    return tag.rsplit("}", 1)[-1].lower() if "}" in tag else tag.lower()
+
+
+def _parse_legacy_archive_texts(texts, payload_id="default", preserved_extras=None):
+    """Best-effort parser converting externally-sealed CustomJohn XML/PS1 files into UI builder meta."""
+    slug = slugify_payload_name(payload_id)
+    meta = {
+        "schema": 2,
+        "payload_id": slug,
+        "payload_name": "Default Custom Payload" if slug == "default" else payload_id,
+        "wifi_ssid": "",
+        "wifi_pass": "",
+        "script_url": "",
+        "winget_apps": [],
+        "extra_winget_apps": "",
+        "skip_oobe": True,
+        "local_user": "",
+        "local_pass": "",
+        "computer_name": "",
+        "timezone": "Eastern Standard Time",
+        "install_openssh": False,
+        "ssh_pubkey": "",
+        "product_keys": {"pro": "", "pro_ws": "", "home": "", "enterprise": "", "education": ""},
+        "custom_ps": "",
+        "preserved_extras": list(preserved_extras or []),
+    }
+
+    # 1. Parse unattend.xml / autounattend.xml
+    for key in ("unattend.xml", "autounattend.xml"):
+        raw = texts.get(key)
+        if not raw:
+            continue
+        try:
+            root = ET.fromstring(raw.lstrip("\ufeff").strip())
+            for elem in root.iter():
+                t = _xml_local(elem.tag)
+                val = (elem.text or "").strip()
+                if t == "timezone" and val:
+                    meta["timezone"] = val
+                elif t == "computername" and val and val != "*":
+                    meta["computer_name"] = val[:15]
+                elif t == "hideeulapage" and val:
+                    meta["skip_oobe"] = (val.lower() == "true")
+                elif t == "localaccount":
+                    uname = ""
+                    upass = ""
+                    for ch in elem:
+                        ct = _xml_local(ch.tag)
+                        if ct == "name" and (ch.text or "").strip():
+                            uname = ch.text.strip()
+                        elif ct == "password":
+                            for pch in ch:
+                                if _xml_local(pch.tag) == "value" and pch.text:
+                                    upass = pch.text
+                    if uname and not meta["local_user"]:
+                        meta["local_user"] = uname
+                        if upass:
+                            meta["local_pass"] = upass
+                elif t == "autologon" and not meta["local_user"]:
+                    for ch in elem:
+                        ct = _xml_local(ch.tag)
+                        if ct == "username" and (ch.text or "").strip():
+                            meta["local_user"] = ch.text.strip()
+                        elif ct == "password":
+                            for pch in ch:
+                                if _xml_local(pch.tag) == "value" and pch.text and not meta["local_pass"]:
+                                    meta["local_pass"] = pch.text
+                elif t == "productkey":
+                    for ch in elem:
+                        if _xml_local(ch.tag) == "key" and (ch.text or "").strip():
+                            k = _clean_win_key(ch.text)
+                            if k and not meta["product_keys"]["pro"]:
+                                meta["product_keys"]["pro"] = k
+        except Exception:
+            pass
+        break
+
+    # 2. Parse Wi-Fi profile XML (under Wifi/*.xml or any WLANProfile XML)
+    for rel, raw in texts.items():
+        if not rel.endswith(".xml") or "wlanprofile" not in raw.lower():
+            continue
+        try:
+            root = ET.fromstring(raw.lstrip("\ufeff").strip())
+            ssid = ""
+            wpass = ""
+            for elem in root.iter():
+                t = _xml_local(elem.tag)
+                val = (elem.text or "").strip()
+                if t == "ssid":
+                    for ch in elem:
+                        if _xml_local(ch.tag) == "name" and (ch.text or "").strip():
+                            ssid = ch.text.strip()
+                elif t == "name" and not ssid and val:
+                    ssid = val
+                elif t == "keymaterial" and val:
+                    wpass = val
+            if ssid:
+                meta["wifi_ssid"] = ssid
+                meta["wifi_pass"] = wpass
+                break
+        except Exception:
+            pass
+
+    # 3. Parse Bootstrap.ps1 for remote script URL
+    boot_txt = texts.get("bootstrap.ps1") or texts.get("scripts/bootstrap.ps1") or ""
+    if boot_txt:
+        m = re.search(r"""(?:\$RemoteUrl|\$ScriptUrl|\$Url)\s*=\s*['"](https?://[^'"]+)['"]""", boot_txt, re.I)
+        if not m:
+            m = re.search(r"""(https?://raw\.githubusercontent\.com/[^\s'"]+\.ps1)""", boot_txt, re.I)
+        if not m:
+            m = re.search(r"""Invoke-WebRequest[^\r\n]*?-Uri\s+['"](https?://[^'"]+)['"]""", boot_txt, re.I)
+        if m:
+            meta["script_url"] = m.group(1).strip()
+
+    # 4. Parse Install-Apps.ps1 for Winget IDs, OpenSSH, SSH keys, and EditionKeys
+    apps_txt = texts.get("install-apps.ps1") or texts.get("scripts/install-apps.ps1") or ""
+    if apps_txt:
+        found_ids = []
+        m_arr = re.search(r"\$Apps\s*=\s*@\(([^)]*)\)", apps_txt, re.I | re.S)
+        if m_arr:
+            for q in re.findall(r"""['"]([A-Za-z0-9][A-Za-z0-9.\-+_]+\.[A-Za-z0-9.\-+_]+)['"]""", m_arr.group(1)):
+                if q not in found_ids:
+                    found_ids.append(q)
+        for q in re.findall(r"""winget\s+install[^\r\n]*?(?:--id|-e\s+--id)\s+['"]?([A-Za-z0-9][A-Za-z0-9.\-+_]+\.[A-Za-z0-9.\-+_]+)['"]?""", apps_txt, re.I):
+            if q not in found_ids:
+                found_ids.append(q)
+        meta["winget_apps"] = found_ids
+
+        if re.search(r"(Win32-OpenSSH|OpenSSH\.Server|install-sshd\.ps1|Set-Service[^\r\n]*sshd)", apps_txt, re.I):
+            meta["install_openssh"] = True
+
+        ssh_keys = []
+        for k in re.findall(r"(ssh-(?:ed25519|rsa|ecdsa-sha2-nistp\d+)\s+[A-Za-z0-9+/=]{24,}(?:\s+[A-Za-z0-9._@+\-]+)?)", apps_txt):
+            k_clean = k.strip()
+            if k_clean not in ssh_keys:
+                ssh_keys.append(k_clean)
+        if ssh_keys:
+            meta["ssh_pubkey"] = "\n".join(ssh_keys)
+            meta["install_openssh"] = True
+
+        ed_lookup = {
+            "professional": "pro",
+            "professionalworkstation": "pro_ws",
+            "core": "home",
+            "enterprise": "enterprise",
+            "education": "education",
+        }
+        for ed_name, pkey in re.findall(r"""['"](ProfessionalWorkstation|Professional|Core|Enterprise|Education)['"]\s*=\s*['"]([A-Za-z0-9\-]{10,29})['"]""", apps_txt, re.I):
+            slot = ed_lookup.get(ed_name.lower())
+            if slot and not meta["product_keys"][slot]:
+                meta["product_keys"][slot] = _clean_win_key(pkey)
+
+    return meta
+
+
+def _add_bytes_to_tar(tf, arcname, data_bytes, mode=0o644):
+    ti = tarfile.TarInfo(name=arcname)
+    ti.size = len(data_bytes)
+    ti.mode = mode
+    ti.mtime = int(os.path.getmtime(__file__))
+    tf.addfile(ti, io.BytesIO(data_bytes))
+
+
+def build_encrypted_payload(
+    cfg, passphrase, payload_name="", out_path=None, delete_plaintext=False,
+    pay_dir=PAYLOAD_DIR, preserve_from_id="", preserve_passphrase="",
+):
+    """Build custom provisioning payload and stream-encrypt (AES-256) with zero plaintext on disk.
+
+    If preserving from an existing sealed archive (e.g. CustomJohn with personal Drivers/),
+    streams every non-UI-managed file/folder straight into the new encrypted archive losslessly.
+    """
     pw = passphrase or ""
     if len(pw) < 4:
         raise RuntimeError("Passphrase must be at least 4 characters.")
@@ -454,6 +774,21 @@ def build_encrypted_payload(cfg, passphrase, payload_name="", out_path=None, del
         out_path, slug = payload_path_for_id(pname, pay_dir=pay_dir)
     else:
         slug = slugify_payload_name(pname)
+
+    # Locate optional source archive to preserve non-managed files (e.g. CustomJohn/Drivers/)
+    src_preserve_path = ""
+    src_preserve_pw = preserve_passphrase or pw
+    if preserve_from_id:
+        pkind, ppath = sb._find_custom_payload(pay_dir, payload_id=preserve_from_id)
+        if pkind == "encrypted" and os.path.isfile(ppath):
+            src_preserve_path = ppath
+    elif os.path.isfile(out_path):
+        # Overwriting an existing archive with the same passphrase? Check if it decrypts so we never drop extras.
+        try:
+            sb.verify_custom_passphrase(src_preserve_pw, pay_dir=pay_dir, payload_id=slug)
+            src_preserve_path = out_path
+        except Exception:
+            src_preserve_path = ""
 
     wifi_ssid = _ascii(cfg.get("wifi_ssid") or "").strip()
     wifi_pass = _ascii(cfg.get("wifi_pass") or "")
@@ -472,15 +807,14 @@ def build_encrypted_payload(cfg, passphrase, payload_name="", out_path=None, del
         "enterprise": _clean_win_key(raw_keys.get("enterprise") or ""),
         "education": _clean_win_key(raw_keys.get("education") or ""),
     }
+    preserved_extras_hint = cfg.get("preserved_extras") if isinstance(cfg.get("preserved_extras"), list) else []
 
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    tmp_dir = tempfile.mkdtemp(prefix="wb-custom-build-")
     tmp_enc = out_path + ".tmp"
+    preserved_files = 0
+    preserved_bytes = 0
     try:
-        root = os.path.join(tmp_dir, ARCHIVE_FOLDER)
-        os.makedirs(root, exist_ok=True)
-
-        # Save builder config inside encrypted archive so user can unlock & re-edit later
+        # Save builder config FIRST inside encrypted archive so future unlocks read it in <200ms
         meta = {
             "schema": 2,
             "payload_id": slug,
@@ -499,76 +833,55 @@ def build_encrypted_payload(cfg, passphrase, payload_name="", out_path=None, del
             "ssh_pubkey": ssh_pubkey,
             "product_keys": product_keys,
             "custom_ps": custom_ps,
+            "preserved_extras": preserved_extras_hint,
         }
-        with open(os.path.join(root, "payload-meta.json"), "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
 
-        if wifi_ssid:
-            wdir = os.path.join(root, "Wifi")
-            os.makedirs(wdir, exist_ok=True)
-            safe_w = re.sub(r"[^A-Za-z0-9._\-]+", "_", wifi_ssid).strip("_") or "wifi"
-            with open(os.path.join(wdir, f"{safe_w}.xml"), "w", encoding="utf-8", newline="\r\n") as f:
-                f.write(_build_wifi_xml(wifi_ssid, wifi_pass))
+        # Use fast gzip level 1 when streaming huge pre-compressed driver archives (>50 MB)
+        comp_lvl = 1 if (src_preserve_path and os.path.getsize(src_preserve_path) > 50 * 1024 * 1024) else 6
 
-        with open(os.path.join(root, "Bootstrap.ps1"), "w", encoding="ascii") as f:
-            f.write(_build_bootstrap_ps1(script_url, wifi_ssid))
+        with _open_encrypted_sink(tmp_enc, pw) as enc_stdin:
+            with tarfile.open(fileobj=enc_stdin, mode="w|gz", compresslevel=comp_lvl) as out_tf:
+                # 1. Write payload-meta.json FIRST for instant future unlock
+                _add_bytes_to_tar(out_tf, f"{ARCHIVE_FOLDER}/payload-meta.json", json.dumps(meta, indent=2).encode("utf-8"))
 
-        with open(os.path.join(root, "Install-Apps.ps1"), "w", encoding="ascii") as f:
-            f.write(_build_install_apps_ps1(
-                winget_apps, ssh_pubkey, custom_ps,
-                product_keys=product_keys, install_openssh=install_openssh,
-            ))
+                # 2. Write UI-managed provisioning files
+                if wifi_ssid:
+                    safe_w = re.sub(r"[^A-Za-z0-9._\-]+", "_", wifi_ssid).strip("_") or "wifi"
+                    _add_bytes_to_tar(out_tf, f"{ARCHIVE_FOLDER}/Wifi/{safe_w}.xml", _build_wifi_xml(wifi_ssid, wifi_pass).encode("utf-8"))
 
-        with open(os.path.join(root, "Stage-Provisioning.ps1"), "w", encoding="ascii") as f:
-            f.write(_build_stage_provisioning_ps1())
+                _add_bytes_to_tar(out_tf, f"{ARCHIVE_FOLDER}/Bootstrap.ps1", _build_bootstrap_ps1(script_url, wifi_ssid).encode("ascii"))
+                _add_bytes_to_tar(
+                    out_tf,
+                    f"{ARCHIVE_FOLDER}/Install-Apps.ps1",
+                    _build_install_apps_ps1(
+                        winget_apps, ssh_pubkey, custom_ps,
+                        product_keys=product_keys, install_openssh=install_openssh,
+                    ).encode("ascii"),
+                )
+                _add_bytes_to_tar(out_tf, f"{ARCHIVE_FOLDER}/Stage-Provisioning.ps1", _build_stage_provisioning_ps1().encode("ascii"))
+                _add_bytes_to_tar(out_tf, f"{ARCHIVE_FOLDER}/unattend.xml", _build_unattend_xml(meta).encode("utf-8"))
 
-        with open(os.path.join(root, "unattend.xml"), "w", encoding="utf-8") as f:
-            f.write(_build_unattend_xml(meta))
-
-        openssl = shutil.which("openssl") or ("/usr/bin/openssl" if not IS_WINDOWS else None)
-        env = os.environ.copy()
-        env["WB_CUSTOM_PASS"] = pw
-        if openssl and os.path.isfile(openssl):
-            p1 = subprocess.Popen(
-                ["tar", "-C", tmp_dir, "-czf", "-", ARCHIVE_FOLDER],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
-            p2 = subprocess.Popen(
-                [openssl, "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-salt", "-pass", "env:WB_CUSTOM_PASS", "-out", tmp_enc],
-                stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-            )
-            p1.stdout.close()
-            _, err2 = p2.communicate()
-            _, err1 = p1.communicate()
-            if p1.returncode != 0 or p2.returncode != 0:
-                detail = (err2 or err1 or b"").decode("utf-8", "replace").strip()[:160]
-                raise RuntimeError(f"Encryption failed: {detail}")
-        elif IS_WINDOWS:
-            # Pure built-in Windows tar.exe + .NET AES-256-CBC PBKDF2-SHA256 200k (100% OpenSSL Salted__ compatible)
-            tar_gz = os.path.join(tmp_dir, "payload.tar.gz")
-            subprocess.run(["tar.exe", "-C", tmp_dir, "-czf", tar_gz, ARCHIVE_FOLDER], check=True)
-            ps_enc = (
-                "$ErrorActionPreference='Stop';"
-                "$pw=[Text.Encoding]::UTF8.GetBytes($env:WB_CUSTOM_PASS);"
-                "$salt=New-Object byte[] 8; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($salt);"
-                "$kdf=New-Object Security.Cryptography.Rfc2898DeriveBytes($pw,$salt,200000,[Security.Cryptography.HashAlgorithmName]::SHA256);"
-                "$kiv=$kdf.GetBytes(48); $kdf.Dispose();"
-                "$aes=[Security.Cryptography.Aes]::Create(); $aes.Mode=[Security.Cryptography.CipherMode]::CBC; $aes.Padding=[Security.Cryptography.PaddingMode]::PKCS7;"
-                "$k=New-Object byte[] 32; $iv=New-Object byte[] 16; [Array]::Copy($kiv,0,$k,0,32); [Array]::Copy($kiv,32,$iv,0,16);"
-                "$aes.Key=$k; $aes.IV=$iv;"
-                "$out=[IO.File]::Create($env:WB_ENC_OUT);"
-                "try { $hdr=[Text.Encoding]::ASCII.GetBytes('Salted__'); $out.Write($hdr,0,8); $out.Write($salt,0,8);"
-                "$cs=New-Object Security.Cryptography.CryptoStream($out,$aes.CreateEncryptor(),[Security.Cryptography.CryptoStreamMode]::Write);"
-                "$in=[IO.File]::OpenRead($env:WB_ENC_IN); try { $in.CopyTo($cs) } finally { $in.Dispose() };"
-                "$cs.FlushFinalBlock(); $cs.Dispose() } finally { $out.Dispose(); $aes.Dispose() }"
-            )
-            env["WB_ENC_IN"] = tar_gz
-            env["WB_ENC_OUT"] = tmp_enc
-            r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps_enc], capture_output=True, text=True, env=env)
-            if r.returncode != 0:
-                raise RuntimeError(f"Windows .NET encryption failed: {(r.stderr or r.stdout).strip()[:160]}")
-        else:
-            raise RuntimeError("openssl binary not found")
+                # 3. Stream-copy any non-managed files/folders (e.g. CustomJohn/Drivers/PRIME_X570-PRO)
+                if src_preserve_path:
+                    with _open_decrypted_stream(src_preserve_path, src_preserve_pw) as dec_stdout:
+                        with tarfile.open(fileobj=dec_stdout, mode="r|gz") as in_tf:
+                            for member in in_tf:
+                                rel = _rel_in_archive(member.name)
+                                if not rel or _is_managed_rel(rel):
+                                    continue
+                                new_ti = tarfile.TarInfo(name=f"{ARCHIVE_FOLDER}/{rel}")
+                                new_ti.type = member.type
+                                new_ti.mode = member.mode
+                                new_ti.mtime = member.mtime
+                                new_ti.size = member.size if member.isfile() else 0
+                                new_ti.linkname = member.linkname
+                                if member.isfile():
+                                    fobj = in_tf.extractfile(member)
+                                    out_tf.addfile(new_ti, fobj)
+                                    preserved_files += 1
+                                    preserved_bytes += member.size
+                                else:
+                                    out_tf.addfile(new_ti)
 
         if not IS_WINDOWS:
             os.chmod(tmp_enc, 0o600)
@@ -586,13 +899,15 @@ def build_encrypted_payload(cfg, passphrase, payload_name="", out_path=None, del
             "payload_name": meta["payload_name"],
             "path": out_path,
             "size_kb": round(os.path.getsize(out_path) / 1024.0, 1),
+            "size_mb": round(os.path.getsize(out_path) / (1024.0 * 1024.0), 2),
             "wifi_ssid": wifi_ssid,
             "script_url": script_url,
             "winget_count": len(winget_apps),
             "install_openssh": meta["install_openssh"],
+            "preserved_files": preserved_files,
+            "preserved_mb": round(preserved_bytes / (1024.0 * 1024.0), 1),
         }
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
         if os.path.exists(tmp_enc):
             try:
                 os.remove(tmp_enc)
@@ -601,62 +916,60 @@ def build_encrypted_payload(cfg, passphrase, payload_name="", out_path=None, del
 
 
 def load_encrypted_payload_meta(passphrase, payload_id="", pay_dir=PAYLOAD_DIR):
-    """Decrypt ONLY payload-meta.json in memory so the UI can pre-fill an existing sealed payload."""
+    """Decrypt payload metadata in memory so the UI can edit BOTH UI-built and externally-sealed archives (e.g. CustomJohn)."""
     sb.verify_custom_passphrase(passphrase, pay_dir=pay_dir, payload_id=payload_id)
     kind, path = sb._find_custom_payload(pay_dir, payload_id=payload_id)
     if kind != "encrypted":
         raise RuntimeError("No encrypted custom payload found.")
-    openssl = shutil.which("openssl") or ("/usr/bin/openssl" if not IS_WINDOWS else None)
-    env = os.environ.copy()
-    env["WB_CUSTOM_PASS"] = passphrase
-    if openssl and os.path.isfile(openssl):
-        p1 = subprocess.Popen(
-            [openssl, "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-pass", "env:WB_CUSTOM_PASS", "-in", path],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
-        )
-        p2 = subprocess.Popen(
-            ["tar", "-xOzf", "-", f"{ARCHIVE_FOLDER}/payload-meta.json"],
-            stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        p1.stdout.close()
-        out, _ = p2.communicate(timeout=30)
-        try:
-            p1.terminate()
-        except Exception:
-            pass
-        p1.wait(timeout=5)
-        if p2.returncode != 0 or not out:
-            raise RuntimeError("Passphrase valid, but this archive was sealed outside the UI Builder (no payload-meta.json to load).")
-        return {"ok": True, "meta": json.loads(out.decode("utf-8"))}
 
-    # Windows .NET fallback: decrypt stream into tar.exe -xOzf -
-    tmp_gz = tempfile.mktemp(prefix="wb-meta-", suffix=".tar.gz")
-    try:
-        ps_dec = (
-            "$ErrorActionPreference='Stop';"
-            "$fs=[IO.File]::OpenRead($env:WB_DEC_IN); $hdr=New-Object byte[] 16; $null=$fs.Read($hdr,0,16);"
-            "$salt=New-Object byte[] 8; [Array]::Copy($hdr,8,$salt,0,8);"
-            "$kdf=New-Object Security.Cryptography.Rfc2898DeriveBytes([Text.Encoding]::UTF8.GetBytes($env:WB_CUSTOM_PASS),$salt,200000,[Security.Cryptography.HashAlgorithmName]::SHA256);"
-            "$kiv=$kdf.GetBytes(48); $kdf.Dispose();"
-            "$aes=[Security.Cryptography.Aes]::Create(); $aes.Mode=[Security.Cryptography.CipherMode]::CBC; $aes.Padding=[Security.Cryptography.PaddingMode]::PKCS7;"
-            "$k=New-Object byte[] 32; $iv=New-Object byte[] 16; [Array]::Copy($kiv,0,$k,0,32); [Array]::Copy($kiv,32,$iv,0,16);"
-            "$aes.Key=$k; $aes.IV=$iv;"
-            "$cs=New-Object Security.Cryptography.CryptoStream($fs,$aes.CreateDecryptor(),[Security.Cryptography.CryptoStreamMode]::Read);"
-            "$out=[IO.File]::Create($env:WB_DEC_OUT); try { $cs.CopyTo($out) } finally { $out.Dispose(); $cs.Dispose(); $fs.Dispose(); $aes.Dispose() }"
-        )
-        env["WB_DEC_IN"] = path
-        env["WB_DEC_OUT"] = tmp_gz
-        subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps_dec], check=True, env=env, capture_output=True)
-        r = subprocess.run(["tar.exe", "-xOzf", tmp_gz, f"{ARCHIVE_FOLDER}/payload-meta.json"], capture_output=True)
-        if r.returncode != 0 or not r.stdout:
-            raise RuntimeError("Passphrase valid, but this archive has no payload-meta.json to load.")
-        return {"ok": True, "meta": json.loads(r.stdout.decode("utf-8"))}
-    finally:
-        if os.path.isfile(tmp_gz):
-            try:
-                os.remove(tmp_gz)
-            except OSError:
-                pass
+    texts = {}
+    extra_buckets = {}
+    extra_total_bytes = 0
+    with _open_decrypted_stream(path, passphrase) as dec_stdout:
+        with tarfile.open(fileobj=dec_stdout, mode="r|gz") as tf:
+            for member in tf:
+                rel = _rel_in_archive(member.name)
+                if not rel:
+                    continue
+                rl = rel.lower()
+                # Fast path: UI-built archives store payload-meta.json FIRST
+                if rl == "payload-meta.json" and member.isfile() and member.size <= 512 * 1024:
+                    raw = tf.extractfile(member).read().decode("utf-8", "replace")
+                    meta = json.loads(raw)
+                    extras = meta.get("preserved_extras") or []
+                    return {
+                        "ok": True,
+                        "meta": meta,
+                        "imported_legacy": False,
+                        "preserved_extras": extras,
+                        "extra_total_mb": round(sum(e.get("mb", 0) for e in extras if isinstance(e, dict)), 1),
+                    }
+                # Collect small text files for legacy CustomJohn auto-import
+                if member.isfile():
+                    if _is_managed_rel(rel):
+                        if member.size <= 512 * 1024 and rl.endswith((".xml", ".ps1", ".txt", ".json")):
+                            fobj = tf.extractfile(member)
+                            if fobj:
+                                texts[rl] = fobj.read().decode("utf-8-sig", "replace")
+                    else:
+                        top = rel.split("/", 1)[0] + ("/" if "/" in rel else "")
+                        b = extra_buckets.setdefault(top, {"name": top, "files": 0, "bytes": 0})
+                        b["files"] += 1
+                        b["bytes"] += member.size
+                        extra_total_bytes += member.size
+
+    preserved_extras = [
+        {"name": v["name"], "files": v["files"], "mb": round(v["bytes"] / (1024.0 * 1024.0), 1)}
+        for v in sorted(extra_buckets.values(), key=lambda x: -x["bytes"])
+    ]
+    meta = _parse_legacy_archive_texts(texts, payload_id=payload_id or "default", preserved_extras=preserved_extras)
+    return {
+        "ok": True,
+        "meta": meta,
+        "imported_legacy": True,
+        "preserved_extras": preserved_extras,
+        "extra_total_mb": round(extra_total_bytes / (1024.0 * 1024.0), 1),
+    }
 
 
 def export_enc_to_usb(part_dev, payload_id="", pay_dir=PAYLOAD_DIR):
