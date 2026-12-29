@@ -417,6 +417,8 @@ def sys_info():
         "version": ver.VERSION,
         "build": ver.BUILD,
         "version_str": ver.VERSION_STR,
+        "license": ver.LICENSE_NAME,
+        "copyright": ver.COPYRIGHT,
         "brand": br.load_brand(),
         "host_vendor": vendor,
         "host_model": model,
@@ -984,6 +986,22 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
   </section>
 </main>
 
+<footer style="max-width:1360px;margin:0 auto;padding:6px 14px 16px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--muted)">
+  <span>WipeBench &middot; <a href="#" onclick="openLicenseModal();return false;" style="color:var(--teal);text-decoration:none;font-weight:600">MIT License</a> &middot; &copy; 2026 John Dykstra (Biggoan1)</span>
+  <a href="#" onclick="openLicenseModal();return false;" style="color:var(--muted);text-decoration:underline">View License</a>
+</footer>
+
+<!-- License Modal -->
+<div id="license-modal" onclick="if(event.target===this)closeLicenseModal()" style="display:none;position:fixed;inset:0;z-index:1850;background:rgba(0,0,0,.68);align-items:center;justify-content:center;padding:16px">
+  <div class="card" style="width:100%;max-width:640px;max-height:86vh;overflow-y:auto;margin:0;box-shadow:0 18px 44px rgba(0,0,0,.5)">
+    <h2 style="margin-bottom:10px">
+      <span id="lic-title">MIT License</span>
+      <button type="button" class="btn sm" onclick="closeLicenseModal()">Close</button>
+    </h2>
+    <pre id="lic-body" style="white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:1.5;background:var(--input-bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:14px;margin:0">Loading license...</pre>
+  </div>
+</div>
+
 <!-- Custom Payload Builder Modal -->
 <div id="custom-builder-modal" style="display:none;position:fixed;inset:0;z-index:1750;background:rgba(0,0,0,.68);align-items:center;justify-content:center;padding:12px">
   <div class="card" style="width:100%;max-width:740px;max-height:90vh;overflow-y:auto;margin:0;box-shadow:0 18px 44px rgba(0,0,0,.5)">
@@ -1235,6 +1253,33 @@ async function api(url, opts){
   const j = await r.json();
   if(!r.ok) throw new Error(j.error || r.statusText);
   return j;
+}
+
+let _licenseTextCache = null;
+async function openLicenseModal(){
+  const m = document.getElementById('license-modal');
+  const t = document.getElementById('lic-title');
+  const b = document.getElementById('lic-body');
+  if (!m) return;
+  m.style.display = 'flex';
+  if (_licenseTextCache) {
+    t.textContent = _licenseTextCache.license || 'MIT License';
+    b.textContent = _licenseTextCache.text || '';
+    return;
+  }
+  b.textContent = 'Loading license...';
+  try {
+    const r = await api('/api/system/license');
+    _licenseTextCache = r;
+    t.textContent = r.license || 'MIT License';
+    b.textContent = r.text || '';
+  } catch (e) {
+    b.textContent = 'MIT License\n\nCopyright (c) 2026 John Dykstra (Biggoan1)';
+  }
+}
+function closeLicenseModal(){
+  const m = document.getElementById('license-modal');
+  if (m) m.style.display = 'none';
 }
 
 function showTab(id, btn){
@@ -2678,6 +2723,7 @@ async function loadSys(){
     document.getElementById('sys-kv').innerHTML = `
       <div class="k">Host</div><div class="v">${esc(s.hostname)} (${esc(s.host_model)} · SN ${esc(s.host_serial)})</div>
       <div class="k">Kiosk Build</div><div class="v">${esc(s.version_str || '')}</div>
+      <div class="k">License</div><div class="v">${esc(s.license || 'MIT License')} &middot; ${esc(s.copyright || 'Copyright (c) 2026 John Dykstra (Biggoan1)')} <button type="button" class="btn sm" style="margin-left:8px;padding:2px 8px;font-size:12px" onclick="openLicenseModal()">View License</button></div>
       <div class="k">Git Source</div><div class="v">${esc((s.brand && s.brand.git_repo_url) || '')} (${esc((s.brand && s.brand.git_branch) || 'main')})</div>
       <div class="k">Network</div><div class="v">${esc(ips || 'Offline')} ${net.wifi&&net.wifi.connected?'('+esc(net.wifi.ssid)+')':''}</div>
       <div class="k">NVMe Storage</div><div class="v">${s.disk_used_gb} GB used / ${s.disk_free_gb} GB free (${s.disk_total_gb} GB total)</div>
@@ -2912,6 +2958,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, out)
             if p == "/api/system":
                 return self._json(200, sys_info())
+            if p == "/api/system/license":
+                return self._json(200, {
+                    "license": ver.LICENSE_NAME,
+                    "copyright": ver.COPYRIGHT,
+                    "text": ver.get_license_text(),
+                })
             return self._json(404, {"error": "Not found"})
         except Exception as e:
             return self._json(500, {"error": str(e)})
