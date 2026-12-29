@@ -422,6 +422,7 @@ HTML = r"""<!doctype html>
   --err-bg: #fef2f2; --err-bd: #dc2626; --err-fg: #7f1d1d;
   --info-bg: #e8f4fd; --info-bd: #0072bc; --info-fg: #004e82;
 }
+__BRAND_ACCENT_CSS__
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
 input, pre { user-select: text; }
 body {
@@ -644,7 +645,8 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
           </div>
           <div class="row">
             <label class="chk" id="lbl-custom" style="display:none"><input type="checkbox" id="b-custom"> <span id="lbl-custom-txt">Include Custom Payload</span></label>
-            <label class="chk"><input type="checkbox" id="b-skippay"> Skip Payload (WinPE + Linux only)</label>
+            <label class="chk" id="lbl-brand" style="display:none"><input type="checkbox" id="b-brand"> <span id="lbl-brand-txt">Apply Organization Branding</span></label>
+            <label class="chk"><input type="checkbox" id="b-skippay"> Skip Payload (EFI + Linux only)</label>
             <label class="chk"><input type="checkbox" id="b-upgwim"> Update install.wim on Upgrade</label>
           </div>
           <div class="row" style="margin-top:6px">
@@ -816,6 +818,41 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         <button type="button" class="btn primary" onclick="saveWipePolicy()">Save Wipe Method</button>
       </div>
       <div id="wp-msg" style="margin-top:8px;font-size:13px"></div>
+    </div>
+    <div class="card">
+      <h2>
+        <span>Organization Branding (Optional — Applied to This Kiosk &amp; Branded Sticks)</span>
+        <button type="button" class="btn sm danger" onclick="resetBrand()">Reset to Generic</button>
+      </h2>
+      <div class="grid2" style="gap:10px;margin-bottom:10px">
+        <div>
+          <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Organization Name</div>
+          <input type="text" id="br-org" data-osk="1" placeholder="Leave blank for generic WipeBench" style="width:100%">
+        </div>
+        <div>
+          <div style="color:var(--muted);font-size:13px;margin-bottom:4px">App Header Title</div>
+          <input type="text" id="br-title" data-osk="1" placeholder="WIPEBENCH KIOSK" style="width:100%">
+        </div>
+        <div>
+          <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Sanitization Policy Name (for audit summaries)</div>
+          <input type="text" id="br-policy" data-osk="1" placeholder="Media Sanitization Policy" style="width:100%">
+        </div>
+        <div>
+          <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Accent Color (optional)</div>
+          <div class="row" style="gap:8px;flex-wrap:nowrap">
+            <input type="color" id="br-color-pick" value="#0072bc" style="width:48px;height:38px;padding:2px;border-radius:6px;border:1px solid var(--border);background:var(--input-bg)" oninput="document.getElementById('br-color').value=this.value">
+            <input type="text" id="br-color" data-osk="1" placeholder="#0072bc (blank = default)" style="flex:1;min-width:0;font-family:monospace">
+          </div>
+        </div>
+      </div>
+      <div class="row" style="align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div class="row" style="align-items:center;gap:10px">
+          <img id="br-logo-prev" src="/brand-logo.png" alt="" style="height:34px;max-width:160px;object-fit:contain;display:none;background:#1a222b;padding:4px 8px;border-radius:6px;border:1px solid var(--border)">
+          <input type="file" id="br-logo-file" accept="image/png,image/svg+xml,image/jpeg,image/webp" onchange="uploadBrandLogo(this)" style="font-size:13px;color:var(--muted)">
+        </div>
+        <button type="button" class="btn primary" onclick="saveBrand()">Save Branding</button>
+      </div>
+      <div id="br-msg" style="margin-top:8px;font-size:13px"></div>
     </div>
     <div class="card">
       <h2><span>Full Wipe History</span></h2>
@@ -1527,6 +1564,7 @@ async function confirmBuild(){
   const variant = document.getElementById('b-variant').value;
   const drivers = document.getElementById('b-drivers').value;
   const custom = document.getElementById('b-custom').checked;
+  const applyBrand = !!(document.getElementById('b-brand') && document.getElementById('b-brand').checked);
   const skippay = document.getElementById('b-skippay').checked;
   let customPass = '';
   if (custom && !skippay && customEncrypted) {
@@ -1534,10 +1572,10 @@ async function confirmBuild(){
     if (pw === null) return;
     customPass = pw;
   }
-  if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers}${custom?', +Custom Payload':''})?`)) return;
+  if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers}${custom?', +Custom Payload':''}${applyBrand?', +Branding':''})?`)) return;
   try {
     await api('/api/build/start', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_custom:custom, custom_passphrase:customPass, skip_payload:skippay})});
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_custom:custom, custom_passphrase:customPass, skip_payload:skippay, apply_brand:applyBrand})});
     pollJob();
     scrollToBuildLog();
   } catch(e){ alert(e.message); }
@@ -1549,6 +1587,7 @@ async function confirmUpgrade(){
   const drivers = document.getElementById('b-drivers').value;
   const upgWim = document.getElementById('b-upgwim').checked;
   const custom = document.getElementById('b-custom').checked;
+  const applyBrand = !!(document.getElementById('b-brand') && document.getElementById('b-brand').checked);
   let customPass = '';
   if (custom && customEncrypted) {
     const pw = await promptCustomPassphrase();
@@ -1564,16 +1603,16 @@ async function confirmUpgrade(){
   }
   let msg;
   if (chk && chk.up_to_date) {
-    msg = `Stick ${d.path} (${d.model}) is ALREADY on the latest version (v${chk.stick_version} · build ${chk.stick_build}, ${variant}).\n\nClick OK to still sync P1/Tools/Kiosk/Drivers (${drivers}${custom?', +Custom Payload':''}) — the 8 GiB Linux reflash will be skipped — or Cancel to skip.`;
+    msg = `Stick ${d.path} (${d.model}) is ALREADY on the latest version (v${chk.stick_version} · build ${chk.stick_build}, ${variant}).\n\nClick OK to still sync P1/Tools/Kiosk/Drivers (${drivers}${custom?', +Custom Payload':''}${applyBrand?', +Branding':''}) — the 8 GiB Linux reflash will be skipped — or Cancel to skip.`;
   } else {
     const cur = (chk && chk.stick_version) ? `v${chk.stick_version} (${chk.stick_build})` : 'older / unknown';
     const lat = chk ? `v${chk.kiosk_version} (${chk.kiosk_build})` : 'latest';
-    msg = `Update available on ${d.path} (${d.model}):\n  Stick: ${cur}\n  Kiosk: ${lat}\n\nUpgrade in-place? Updates WinPE/GRUB + Linux (${variant}) + Tools + Kiosk + Drivers (${drivers}${custom?', +Custom Payload':''}) while keeping Evidence/.`;
+    msg = `Update available on ${d.path} (${d.model}):\n  Stick: ${cur}\n  Kiosk: ${lat}\n\nUpgrade in-place? Updates EFI/GRUB + Linux (${variant}) + Tools + Kiosk + Drivers (${drivers}${custom?', +Custom Payload':''}${applyBrand?', +Branding':''}) while keeping Evidence/.`;
   }
   if(!confirm(msg)) return;
   try {
     await api('/api/build/upgrade', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_wim:upgWim, include_kiosk:true, include_custom:custom, custom_passphrase:customPass})});
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_wim:upgWim, include_kiosk:true, include_custom:custom, custom_passphrase:customPass, apply_brand:applyBrand})});
     pollJob();
     scrollToBuildLog();
   } catch(e){ alert(e.message); }
@@ -1910,6 +1949,54 @@ async function saveWipePolicy(){
     msg.innerHTML = `<span class="badge red">Save failed: ${esc(e.message)}</span>`;
   }
 }
+async function saveBrand(){
+  const msg = document.getElementById('br-msg');
+  msg.innerHTML = '<span class="badge amber">Saving branding…</span>';
+  try {
+    const body = {
+      org_name: document.getElementById('br-org').value,
+      app_title: document.getElementById('br-title').value,
+      policy_name: document.getElementById('br-policy').value,
+      accent_color: document.getElementById('br-color').value,
+    };
+    const b = await api('/api/system/brand', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    msg.innerHTML = `<span class="badge green">Branding saved (${esc(b.org_name || 'Generic')}) — reloading header…</span>`;
+    setTimeout(() => location.reload(), 600);
+  } catch(e) {
+    msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+  }
+}
+function uploadBrandLogo(input){
+  const f = input && input.files && input.files[0];
+  if (!f) return;
+  const msg = document.getElementById('br-msg');
+  if (f.size > 512 * 1024) { msg.innerHTML = '<span class="badge red">Logo must be under 512 KB.</span>'; return; }
+  const reader = new FileReader();
+  reader.onload = async () => {
+    msg.innerHTML = '<span class="badge amber">Uploading logo…</span>';
+    try {
+      await api('/api/system/brand/logo', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({data_url: reader.result})});
+      const prev = document.getElementById('br-logo-prev');
+      if (prev) { prev.src = '/brand-logo.png?t=' + Date.now(); prev.style.display = ''; }
+      msg.innerHTML = '<span class="badge green">Logo saved — reloading header…</span>';
+      setTimeout(() => location.reload(), 600);
+    } catch(e) {
+      msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+    }
+  };
+  reader.readAsDataURL(f);
+}
+async function resetBrand(){
+  if (!confirm('Reset this Kiosk back to generic WipeBench branding (removes org name, accent color, and logo)?')) return;
+  const msg = document.getElementById('br-msg');
+  try {
+    await api('/api/system/brand/reset', {method:'POST'});
+    msg.innerHTML = '<span class="badge green">Reset to generic WipeBench — reloading…</span>';
+    setTimeout(() => location.reload(), 600);
+  } catch(e) {
+    msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+  }
+}
 async function powerAction(action){
   if(!confirm(`Are you sure you want to ${action === 'reboot' ? 'REBOOT' : 'SHUT DOWN'} the WipeBench Kiosk?`)) return;
   try { await api('/api/system/' + action, {method:'POST'}); alert(action === 'reboot' ? 'Rebooting…' : 'Shutting down…'); }
@@ -2021,6 +2108,26 @@ async function loadSys(){
         ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Include Custom Payload'
         : 'Include Custom Payload';
     }
+    const br = s.brand || {};
+    const lblBrand = document.getElementById('lbl-brand');
+    const lblBrandTxt = document.getElementById('lbl-brand-txt');
+    if (lblBrand) {
+      lblBrand.style.display = br.is_branded ? '' : 'none';
+      if (!br.is_branded && document.getElementById('b-brand')) document.getElementById('b-brand').checked = false;
+    }
+    if (lblBrandTxt && br.org_name) lblBrandTxt.textContent = `Apply Branding (${br.org_name})`;
+    const brOrg = document.getElementById('br-org');
+    const brTitle = document.getElementById('br-title');
+    const brPol = document.getElementById('br-policy');
+    const brCol = document.getElementById('br-color');
+    const brPick = document.getElementById('br-color-pick');
+    const brPrev = document.getElementById('br-logo-prev');
+    if (brOrg && document.activeElement !== brOrg) brOrg.value = br.org_name || '';
+    if (brTitle && document.activeElement !== brTitle) brTitle.value = br.app_title || 'WIPEBENCH KIOSK';
+    if (brPol && document.activeElement !== brPol) brPol.value = br.policy_name || 'Media Sanitization Policy';
+    if (brCol && document.activeElement !== brCol) brCol.value = br.accent_color || '';
+    if (brPick && br.accent_color) brPick.value = br.accent_color;
+    if (brPrev) brPrev.style.display = br.has_logo ? '' : 'none';
     const wp = s.wipe_policy || {};
     const wpStrat = document.getElementById('wp-strategy');
     const wpMeth = document.getElementById('wp-method');
@@ -2037,7 +2144,7 @@ async function loadSys(){
       <div class="k">NVMe Storage</div><div class="v">${s.disk_used_gb} GB used / ${s.disk_free_gb} GB free (${s.disk_total_gb} GB total)</div>
       <div class="k">Wipe Policy</div><div class="v">${s.killdisk_ready ? esc((wp.firmware_purge_first===false?'Always Overwrite: ':'Firmware Purge → ') + (wp.method_label||'NIST 800-88 Clear') + ' (verify=' + (wp.verify_mode||'last') + ')') : 'nwipe Missing'}</div>
       <div class="k">Certificates</div><div class="v">${s.cert_count} file(s) ready for USB export</div>
-      <div class="k">Image Set</div><div class="v">${(s.variants.variants||[]).map(v=>v.variant).join(', ')||'syncing'} · WinPE:${s.variants.has_winpe?'OK':'no'} · WIM:${s.variants.install_wim_gb}GB</div>`;
+      <div class="k">Image Set</div><div class="v">${(s.variants.variants||[]).map(v=>v.variant).join(', ')||'syncing'} · EFI:${(s.variants.has_efi||s.variants.has_winpe)?'OK':'no'} · WIM:${s.variants.install_wim_gb}GB</div>`;
   } catch(e){}
 }
 
@@ -2184,16 +2291,23 @@ class Handler(BaseHTTPRequestHandler):
                     f'<img src="/brand-logo.png" alt="{b["org_name"] or b["app_title"]}" class="brand-logo"><span class="sep"></span>'
                     if b["has_logo"] else ""
                 )
+                accent_css = (
+                    f":root {{ --teal: {b['accent_color']}; --teal-dim: {b['accent_color']}; }}\n"
+                    f":root[data-theme=\"light\"] {{ --teal: {b['accent_color']}; --hdr-bg: linear-gradient(180deg, {b['accent_color']}, {b['accent_color']}); }}\n"
+                    if b.get("accent_color") else ""
+                )
                 page = (
                     HTML.replace("__VERSION_STR__", ver.VERSION_STR)
                     .replace("__PAGE_TITLE__", b["page_title"])
                     .replace("__APP_TITLE__", b["app_title"])
                     .replace("__BRAND_LOGO_HTML__", logo_html)
+                    .replace("__BRAND_ACCENT_CSS__", accent_css)
                 )
                 return self._send(200, page, "text/html; charset=utf-8")
             if p == "/brand-logo.png":
                 if os.path.isfile(br.BRAND_LOGO):
-                    return self._send(200, open(br.BRAND_LOGO, "rb").read(), "image/png")
+                    b = br.load_brand()
+                    return self._send(200, open(br.BRAND_LOGO, "rb").read(), b.get("logo_mime", "image/png"))
                 return self._json(404, {"error": "logo not found"})
             if p == "/api/dock/status":
                 force = (parse_qs(u.query).get("force", ["0"])[0] == "1")
@@ -2310,6 +2424,7 @@ class Handler(BaseHTTPRequestHandler):
                 include_custom = bool(body.get("include_custom", False))
                 custom_passphrase = body.get("custom_passphrase", "")
                 skip_payload = bool(body.get("skip_payload", False))
+                apply_brand = bool(body.get("apply_brand", False))
                 if include_custom and not skip_payload:
                     sb.verify_custom_passphrase(custom_passphrase)
                 _start_job(
@@ -2318,7 +2433,7 @@ class Handler(BaseHTTPRequestHandler):
                     lambda: sb.build_stick(
                         dev, variant=variant, drivers_mode=drivers_mode,
                         include_custom=include_custom, custom_passphrase=custom_passphrase,
-                        skip_payload=skip_payload,
+                        skip_payload=skip_payload, apply_brand=apply_brand,
                         log_cb=_job_log, progress_cb=_job_prog,
                     ),
                 )
@@ -2338,6 +2453,7 @@ class Handler(BaseHTTPRequestHandler):
                 include_custom = bool(body.get("include_custom", False))
                 custom_passphrase = body.get("custom_passphrase", "")
                 force_p2 = bool(body.get("force_p2", False))
+                apply_brand = bool(body.get("apply_brand", False))
                 if include_custom:
                     sb.verify_custom_passphrase(custom_passphrase)
                 _start_job(
@@ -2347,7 +2463,7 @@ class Handler(BaseHTTPRequestHandler):
                         dev, variant=variant, drivers_mode=drivers_mode,
                         include_wim=include_wim, include_kiosk=include_kiosk,
                         include_custom=include_custom, custom_passphrase=custom_passphrase,
-                        force_p2=force_p2,
+                        force_p2=force_p2, apply_brand=apply_brand,
                         log_cb=_job_log, progress_cb=_job_prog,
                     ),
                 )
@@ -2454,6 +2570,17 @@ class Handler(BaseHTTPRequestHandler):
                     overwrite_method=body.get("overwrite_method", "zero"),
                     verify_mode=body.get("verify_mode", "last"),
                 ))
+            if p == "/api/system/brand":
+                return self._json(200, br.save_brand(
+                    org_name=body.get("org_name", ""),
+                    app_title=body.get("app_title", "WIPEBENCH KIOSK"),
+                    policy_name=body.get("policy_name", "Media Sanitization Policy"),
+                    accent_color=body.get("accent_color", ""),
+                ))
+            if p == "/api/system/brand/logo":
+                return self._json(200, br.save_logo(body.get("data_url", ""), mime=body.get("mime", "image/png")))
+            if p == "/api/system/brand/reset":
+                return self._json(200, br.reset_brand())
             if p == "/api/system/git-update":
                 res = git_self_update(force=bool(body.get("force", False)))
                 if res.get("restarting"):

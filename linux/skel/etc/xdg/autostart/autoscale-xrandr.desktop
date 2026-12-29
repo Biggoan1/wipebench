@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Exec=/usr/local/bin/autoscale-xrandr.sh
+Name=AutoScale Display
+Comment=Automatic Xrandr-based scaling on login

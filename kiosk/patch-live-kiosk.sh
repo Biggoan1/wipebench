@@ -46,16 +46,12 @@ patch_img() {
     fi
   fi
 
-  # Copy WipeBench Kiosk 2.0 app + live_kiosk.sh + install_kiosk.sh + terminal launcher
+  # Copy WipeBench Kiosk app + scripts (keep linux-part.img 100% generic; branding rides on P3/Branding/)
   mkdir -p "$MNT/opt/wipebench-station"
   rm -f "$MNT/opt/wipebench-station/"*.png
   cp -a /opt/wipebench-station/*.py "$MNT/opt/wipebench-station/"
-  if [ "$mode" = "branded" ] && [ -d /etc/wipebench-kiosk ]; then
-    mkdir -p "$MNT/etc/wipebench-kiosk"
-    cp -a /etc/wipebench-kiosk/* "$MNT/etc/wipebench-kiosk/" 2>/dev/null || true
-  else
-    rm -rf "$MNT/etc/wipebench-kiosk"
-  fi
+  [ -d /opt/wipebench-station/config ] && cp -a /opt/wipebench-station/config "$MNT/opt/wipebench-station/"
+  rm -rf "$MNT/etc/wipebench-kiosk"
   cp -a /opt/wipebench-station/live_kiosk.sh "$MNT/opt/wipebench/live_kiosk.sh"
   cp -a /opt/wipebench-station/install_kiosk.sh "$MNT/opt/wipebench/install_kiosk.sh"
   cp -a /opt/wipebench-station/launch_autowipe.sh "$MNT/opt/wipebench/launch_autowipe.sh"
@@ -169,7 +165,23 @@ print(f"Updated {mf_path}: sha256={digest[:16]}...")
 PY
 }
 
-patch_img "linux-part.img" "wipebench-image.json" "branded"
+# Ensure clean pure-GRUB efi/ boot tree exists alongside linux images (no WinPE)
+if [ ! -d "$IMG_ROOT/efi/EFI/Boot" ] && [ -d "$IMG_ROOT/winpe/EFI/Boot" ]; then
+  echo "=== Migrating pure-GRUB boot files winpe/ -> efi/ (excluding WinPE/SMS/boot.wim) ==="
+  mkdir -p "$IMG_ROOT/efi/EFI" "$IMG_ROOT/efi/boot"
+  rsync -a "$IMG_ROOT/winpe/EFI/Boot" "$IMG_ROOT/efi/EFI/"
+  rsync -a "$IMG_ROOT/winpe/boot/grub" "$IMG_ROOT/efi/boot/"
+fi
+if [ -d "$IMG_ROOT/efi/EFI/Boot" ]; then
+  cat > "$IMG_ROOT/efi/EFI/Boot/grub.cfg" <<'EGRUB'
+search --no-floppy --label --set=root WB_EFI
+set prefix=($root)/boot/grub
+configfile $prefix/grub.cfg
+EGRUB
+  [ -f /opt/wipebench-station/grub.cfg ] && cp -f /opt/wipebench-station/grub.cfg "$IMG_ROOT/efi/boot/grub/grub.cfg"
+fi
+
+patch_img "linux-part.img" "wipebench-image.json" "generic"
 patch_img "linux-part.img.outside" "wipebench-image.outside.json" "generic"
 rmdir "$MNT" 2>/dev/null || true
 echo "=== BOTH IMAGES UPDATED FOR LIVE + INSTALL KIOSK ==="
