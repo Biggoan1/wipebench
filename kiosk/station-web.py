@@ -1066,6 +1066,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Notepad++.Notepad++"> Notepad++</label>
         <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="Tailscale.Tailscale"> Tailscale</label>
         <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" class="cb-wg" value="AdamGell.CMTraceOpen"> CMTrace Open</label>
+        <label class="chk" style="padding:6px 9px;font-size:13px"><input type="checkbox" id="cb-wg-openssh" onchange="document.getElementById('cb-install-ssh').checked=this.checked"> OpenSSH Server</label>
       </div>
       <input type="text" id="cb-wg-extra" data-osk="1" placeholder="Additional Winget Package IDs (comma-separated, e.g. WireGuard.WireGuard, Mozilla.Firefox)" style="width:100%;margin-top:6px">
     </div>
@@ -1103,7 +1104,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
     </div>
 
     <div style="margin-bottom:10px;padding:10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border)">
-      <label class="chk" style="padding:4px 6px;font-size:13px;margin-bottom:6px"><input type="checkbox" id="cb-install-ssh"> <b>Install OpenSSH Server</b> (Win32-OpenSSH + TCP 22 firewall + PowerShell default shell)</label>
+      <label class="chk" style="padding:4px 6px;font-size:13px;margin-bottom:6px"><input type="checkbox" id="cb-install-ssh" onchange="const q=document.getElementById('cb-wg-openssh');if(q)q.checked=this.checked"> <b>Install OpenSSH Server</b> (Win32-OpenSSH + TCP 22 firewall + PowerShell default shell)</label>
       <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Fleet / Authorized SSH Public Key(s) — one per line (installed to <code>administrators_authorized_keys</code>)</div>
       <textarea id="cb-ssh-pub" data-osk="1" rows="2" placeholder="ssh-ed25519 AAAA... fleet@jumpbox" style="width:100%;font-family:monospace;font-size:12px;background:var(--input-bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px"></textarea>
     </div>
@@ -1771,7 +1772,10 @@ async function loadExistingCustom(){
     document.getElementById('cb-cname').value = m.computer_name || '';
     document.getElementById('cb-tz').value = m.timezone || 'Eastern Standard Time';
     document.getElementById('cb-skip-oobe').checked = m.skip_oobe !== false;
-    document.getElementById('cb-install-ssh').checked = !!(m.install_openssh || m.ssh_pubkey);
+    const sshOn = !!(m.install_openssh || m.ssh_pubkey);
+    document.getElementById('cb-install-ssh').checked = sshOn;
+    const qSsh = document.getElementById('cb-wg-openssh');
+    if (qSsh) qSsh.checked = sshOn;
     document.getElementById('cb-ssh-pub').value = m.ssh_pubkey || '';
     const pk = m.product_keys || {};
     document.getElementById('cb-key-pro').value = pk.pro || '';
