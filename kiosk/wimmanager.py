@@ -146,7 +146,7 @@ def check_microsoft_latest():
             with open(cab, "wb") as f:
                 shutil.copyfileobj(resp, f)
         if IS_WINDOWS:
-            subprocess.run(["expand.exe", cab, "-F:*", stage], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["expand.exe", cab, os.path.join(stage, "products.xml")], check=True, stdout=subprocess.DEVNULL)
         else:
             subprocess.run(["cabextract", "-q", "-d", stage, cab], check=True)
         xml_path = os.path.join(stage, "products.xml")
