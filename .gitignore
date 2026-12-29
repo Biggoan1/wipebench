@@ -18,8 +18,9 @@
 !.gitattributes
 
 # Named single files only - NOT *.json. The driver payload's sku-index.json and the image
-# manifests are build artefacts and must stay out; this one file is hand-maintained source.
+# manifests are build artefacts and must stay out; these hand-maintained config files are source.
 !config/match-rules.json
+!config/vendors.json
 
 # --- never, regardless of extension ---
 # BIOS password material: derives an admin password from identifiers printed on the chassis

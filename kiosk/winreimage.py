@@ -12,7 +12,10 @@ Given a target block device (NVMe, SATA, or loop device) and an install.wim:
   6. Registers "Windows Boot Manager" in UEFI NVRAM via efibootmgr (skipped on loop devices)
 """
 import argparse, os, re, shutil, struct, subprocess, sys, tempfile, time, uuid
-import hivex
+try:
+    import hivex
+except ImportError:
+    hivex = None  # Only required on Linux Live USB for pure-Linux UEFI BCD generation
 
 BOOTMGR_GUID = "{9dea862c-5cdd-4e70-acc1-f32b344d4795}"
 BOOTLOADER_SETTINGS_GUID = "{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}"

@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "note": "Built-in hardware vendor registry for WipeBench 3.0. User-added vendors are stored separately in Drivers/custom-vendors.json so git updates never overwrite them.",
+  "vendors": [
+    {
+      "id": "dell",
+      "name": "Dell",
+      "dmi_patterns": ["dell"],
+      "folder_prefixes": [
+        "dell", "latitude", "optiplex", "precision", "xps", "vostro", "inspiron",
+        "pro_13", "pro_14", "pro_16", "pro_max", "pro_micro", "pro_slim", "pro_tower"
+      ],
+      "catalog_type": "dell_cab",
+      "catalog_url": "https://downloads.dell.com/catalog/DriverPackCatalog.cab",
+      "enabled": true,
+      "builtin": true
+    },
+    {
+      "id": "hp",
+      "name": "HP",
+      "dmi_patterns": ["hp", "hewlett-packard", "hewlett packard"],
+      "folder_prefixes": [
+        "hp_", "hp-", "elitebook", "probook", "zbook", "elitedesk", "prodesk",
+        "elite_", "pro_mini", "pro_sff", "pro_tower", "omnibook", "dragonfly", "z2_", "z4_", "z6_", "z8_"
+      ],
+      "catalog_type": "hp_cab",
+      "catalog_url": "https://hpia.hpcloud.hp.com/downloads/driverpackcatalog/HPClientDriverPackCatalog.cab",
+      "enabled": true,
+      "builtin": true
+    },
+    {
+      "id": "lenovo",
+      "name": "Lenovo",
+      "dmi_patterns": ["lenovo"],
+      "folder_prefixes": [
+        "lenovo_", "lenovo-", "thinkpad", "thinkcentre", "thinkstation", "thinkbook", "ideapad", "yoga_"
+      ],
+      "catalog_type": "lenovo_xml",
+      "catalog_url": "https://download.lenovo.com/cdrt/td/catalogv2.xml",
+      "enabled": true,
+      "builtin": true
+    },
+    {
+      "id": "microsoft",
+      "name": "Microsoft",
+      "dmi_patterns": ["microsoft"],
+      "folder_prefixes": ["surface"],
+      "catalog_type": "surface_json",
+      "catalog_url": "https://raw.githubusercontent.com/maurice-daly/DriverAutomationTool/master/Data/OSDCatalogMicrosoftDriverPack.json",
+      "enabled": true,
+      "builtin": true
+    },
+    {
+      "id": "panasonic",
+      "name": "Panasonic",
+      "dmi_patterns": ["panasonic"],
+      "folder_prefixes": ["cf-", "cf3", "cf5", "cf2", "cf4", "fz-", "fz4", "fz5", "fzg", "fzm", "toughbook", "panasonic"],
+      "catalog_type": "panasonic_html",
+      "catalog_url": "https://global-pc-support.connect.panasonic.com/driver/deployment-support-tools/driver-pack",
+      "enabled": true,
+      "builtin": true
+    }
+  ]
+}
