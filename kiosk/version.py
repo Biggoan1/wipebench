@@ -1,8 +1,8 @@
 """Single source of truth for WipeBench Kiosk version, build & license."""
 import os
 
-VERSION = "3.3.3"
-BUILD = "2026.12.29.14"
+VERSION = "3.3.4"
+BUILD = "2026.12.29.15"
 VERSION_STR = f"v{VERSION} (build {BUILD})"
 
 LICENSE_NAME = "MIT License"

@@ -26,7 +26,7 @@ All Windows scripts are pure ASCII and work in both **Windows PowerShell 5.1 (`p
    ```powershell
    irm https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.ps1 | iex
    ```
-   *(To launch from an existing checkout instead, run `.\Start-WipeBenchKiosk.ps1`.)*
+   *(To launch from an existing checkout instead, run `.\Start-WipeBenchKiosk.ps1`. On Linux — Debian/Ubuntu/Fedora/Arch — run `curl -fsSL https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.sh | sudo bash`.)*
 2. **First-run wizard:**
    - **Python 3.10+:** If missing or older, choose `[1]` to install/upgrade Python 3.12 via `winget`, OR `[2]` for an isolated portable Python install inside `<RepoRoot>\bin\python\` (zero system changes).
    - **WSL2 (optional):** Only required if you want to build custom Debian 13 Linux images locally (`tools/build-linux-image.sh`). If you plan to download prebuilt clean images from GitHub Releases, skip WSL2.
