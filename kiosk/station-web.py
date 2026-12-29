@@ -726,7 +726,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
           <div class="grid2" style="gap:10px">
             <div>
               <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Custom Payload (AES-256)</div>
-              <select id="b-custom-select" style="width:100%">
+              <select id="b-custom-select" style="width:100%" onchange="syncSkipPayloadState()">
                 <option value="">None (Standard clean Windows 11)</option>
               </select>
             </div>
@@ -739,7 +739,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
           </div>
           <div class="row">
             <label class="chk" id="b-wifi-wrap"><input type="checkbox" id="b-incwifi" onchange="_stickWifiTouched=true"> <span id="b-wifi-lbl">Include Boot Stick Wi-Fi (none configured)</span></label>
-            <label class="chk"><input type="checkbox" id="b-skippay"> Skip Payload (EFI + Linux only)</label>
+            <label class="chk" id="b-skippay-wrap"><input type="checkbox" id="b-skippay"> Skip Payload (EFI + Linux only)</label>
             <label class="chk"><input type="checkbox" id="b-upgwim"> Update install.wim on Upgrade</label>
           </div>
           <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;align-items:stretch;margin-top:6px">
@@ -1990,6 +1990,28 @@ async function fillCustomWifiFromHost(sel){
   sel.value = '';
 }
 
+function syncSkipPayloadState(){
+  const bsel = document.getElementById('b-custom-select');
+  const cb = document.getElementById('b-skippay');
+  const wrap = document.getElementById('b-skippay-wrap');
+  if (!cb) return;
+  const hasCustom = !!(bsel && bsel.value);
+  if (hasCustom) {
+    cb.checked = false;
+    cb.disabled = true;
+    if (wrap) {
+      wrap.style.opacity = '0.5';
+      wrap.title = 'Disabled while a Custom Payload is selected (set Drivers Included = Skip Drivers for a light stick with Custom Payload)';
+    }
+  } else {
+    cb.disabled = false;
+    if (wrap) {
+      wrap.style.opacity = '';
+      wrap.title = '';
+    }
+  }
+}
+
 function populateCustomPayloadSelects(){
   const bsel = document.getElementById('b-custom-select');
   if (bsel) {
@@ -2002,6 +2024,7 @@ function populateCustomPayloadSelects(){
       }).join('');
     if (Array.from(bsel.options).some(o => o.value === prev)) bsel.value = prev;
   }
+  syncSkipPayloadState();
   const esel = document.getElementById('cb-edit-select');
   if (esel) {
     const prevE = esel.value;
@@ -2259,7 +2282,7 @@ async function confirmBuild(){
   }
   const cpLbl = custom ? `, +Custom:${cpObj ? cpObj.name : customId}` : '';
   const bpLbl = brandProfile ? `, +Brand:${bpObj ? bpObj.name : brandProfile}` : '';
-  const wifiLbl = incWifi && !skippay ? `, +WiFi:${stickWifiCache.count}` : '';
+  const wifiLbl = incWifi ? `, +WiFi:${stickWifiCache.count}` : '';
   if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers}${cpLbl}${bpLbl}${wifiLbl})?`)) return;
   try {
     await api('/api/build/start', {method:'POST', headers:{'Content-Type':'application/json'},

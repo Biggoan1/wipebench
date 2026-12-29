@@ -545,11 +545,11 @@ if (-not $SkipPayload -and (Test-Path $payDir)) {
             robocopy (Join-Path $payDir $CustomFolder) "${payLetter}:\$CustomFolder" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
         }
     }
-    Stage-Branding -PayDriveLetter $payLetter
-    Stage-StickWifi -PayDriveLetter $payLetter
 } elseif ($SkipPayload) {
-    Say "  -SkipPayload: skipping payload." Yellow
+    Say "  -SkipPayload: skipping Windows install.wim, Drivers, and Custom Payload." Yellow
 }
+Stage-Branding -PayDriveLetter $payLetter
+Stage-StickWifi -PayDriveLetter $payLetter
 Write-StickManifest -Root "${payLetter}:\" -Partition "payload"
 
 Step "4b" "Copying WipeBench tools & docs"
