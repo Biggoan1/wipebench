@@ -548,9 +548,23 @@ def list_disks(job_running=False, force_smart=False):
     return disks
 
 
+def _load_payload_names(pay_dir):
+    """Load optional slug -> exact display name map (non-secret labels only)."""
+    p = os.path.join(pay_dir, "CustomPayloads", ".names.json")
+    if os.path.isfile(p):
+        try:
+            d = json.loads(open(p, "r", encoding="utf-8").read())
+            if isinstance(d, dict):
+                return {str(k).lower(): str(v).strip() for k, v in d.items() if str(v).strip()}
+        except Exception:
+            pass
+    return {}
+
+
 def list_custom_payloads(pay_dir=None):
     """Return all available custom payloads (root legacy + named payload/CustomPayloads/*.tar.gz.enc)."""
     pay = pay_dir or os.path.join(IMAGE_ROOT, "payload")
+    names = _load_payload_names(pay)
     out = []
     has_root_enc = False
     for enc_name in ("CustomPayload.tar.gz.enc", "CustomJohn.tar.gz.enc"):
@@ -559,7 +573,7 @@ def list_custom_payloads(pay_dir=None):
             has_root_enc = True
             out.append({
                 "id": "default",
-                "name": "Default Custom Payload",
+                "name": names.get("default") or "Default Custom Payload",
                 "filename": enc_name,
                 "path": ep,
                 "encrypted": True,
@@ -575,7 +589,7 @@ def list_custom_payloads(pay_dir=None):
             if not os.path.isfile(ep):
                 continue
             slug = fn[:-len(".tar.gz.enc")]
-            label = slug.replace("-", " ").replace("_", " ").strip().title() or slug
+            label = names.get(slug.lower()) or slug.replace("-", " ").replace("_", " ").strip().title() or slug
             out.append({
                 "id": slug,
                 "name": label,
