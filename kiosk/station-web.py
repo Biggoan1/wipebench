@@ -2717,13 +2717,19 @@ async function loadSys(){
     }
     if (s.is_windows && !winInitDone) {
       winInitDone = true;
+      const nd = document.getElementById('nav-dock');
+      if (nd) nd.style.display = 'none';
       const nn = document.getElementById('nav-network');
       if (nn) nn.style.display = 'none';
+      const nb = document.getElementById('nav-build');
+      if (nb) nb.textContent = '1. Build Stick';
+      const ndr = document.getElementById('nav-drivers');
+      if (ndr) ndr.textContent = '2. Drivers';
+      const nh = document.getElementById('nav-history');
+      if (nh) nh.textContent = '3. Logs & Kiosk';
       const pd = document.getElementById('p-dock');
       if (pd) { pd.textContent = 'Windows Kiosk Builder'; pd.className = 'pill ok'; }
-      const db = document.getElementById('dock-body');
-      if (db) db.innerHTML = '<div class="alert info"><b>Windows Kiosk Mode</b> — Use <b>2. Build Stick</b>, <b>3. Drivers</b>, and <b>5. Logs &amp; Kiosk</b> (Branding) here. Boot any WipeBench USB stick into <b>Live Kiosk</b> mode for JMicron NVMe/SATA Dock Wipe.</div>';
-      showTab('build', document.getElementById('nav-build'));
+      showTab('build', nb);
     }
     document.getElementById('p-disk').textContent = `Free: ${s.disk_free_gb} / ${s.disk_total_gb} GB`;
     const pm = document.getElementById('p-model');
