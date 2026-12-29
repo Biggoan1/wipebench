@@ -1030,9 +1030,14 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       <div id="sw-host-list" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">
         <span style="color:var(--muted);font-size:13px">Loading saved Wi-Fi profiles…</span>
       </div>
-      <div class="row" style="gap:8px;align-items:center">
+      <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
         <button type="button" class="btn sm primary" id="sw-btn-import" onclick="importSelectedHostWifi()" disabled>Import Selected Wi-Fi</button>
+        <input type="file" id="sw-xml-file" accept=".xml" multiple style="display:none" onchange="importWindowsWifiXmlFiles(this)">
+        <button type="button" class="btn sm" onclick="document.getElementById('sw-xml-file').click()">Import Windows .xml File(s)</button>
         <span id="sw-import-msg" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin-top:6px">
+        From another Windows PC (or wired desktop): run <code>netsh wlan export profile key=clear folder=C:\Wifi</code> and import the <code>.xml</code> file(s) here.
       </div>
     </div>
 
@@ -1852,7 +1857,9 @@ async function loadHostWifiProfiles(){
     }
     const profs = r.profiles || [];
     if (!profs.length) {
-      list.innerHTML = '<span style="color:var(--muted);font-size:13px">No saved Wi-Fi profiles found on this computer. Add one manually below.</span>';
+      list.innerHTML = r.platform === 'windows'
+        ? '<span style="color:var(--muted);font-size:13px">No saved Wi-Fi profiles found on this PC (wired / no Wi-Fi adapter). Use <b>Import Windows .xml File(s)</b> or add manually below.</span>'
+        : '<span style="color:var(--muted);font-size:13px">No saved Wi-Fi profiles found on this Linux host. Use <b>Import Windows .xml File(s)</b> or add manually below.</span>';
       updateHostWifiBtn();
       return;
     }
@@ -1895,6 +1902,34 @@ async function importSelectedHostWifi(){
   } catch(e){
     msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
   }
+}
+async function importWindowsWifiXmlFiles(inp){
+  const files = Array.from((inp && inp.files) || []);
+  if (!files.length) return;
+  const msg = document.getElementById('sw-import-msg');
+  msg.innerHTML = '<span class="badge amber">Importing Windows Wi-Fi XML…</span>';
+  try {
+    const payload = [];
+    for (const f of files) {
+      const xml = await f.text();
+      payload.push({filename: f.name, xml});
+    }
+    const r = await api('/api/wifi/import-xml', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({files: payload})});
+    _stickWifiTouched = false;
+    updateStickWifiBuildUI(r);
+    renderStickWifiList();
+    loadHostWifiProfiles();
+    const okN = (r.imported || []).length;
+    const errs = r.errors || [];
+    if (errs.length) {
+      msg.innerHTML = `<span class="badge amber">Imported ${okN}; skipped: ${esc(errs.join('; '))}</span>`;
+    } else {
+      msg.innerHTML = `<span class="badge green">Imported ${okN} XML profile${okN===1?'':'s'} ✓</span>`;
+    }
+  } catch(e){
+    msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+  }
+  inp.value = '';
 }
 async function addManualStickWifi(){
   const ssid = (document.getElementById('sw-ssid').value || '').trim();
@@ -3659,6 +3694,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, nm.delete_stick_wifi(body.get("ssid", "")))
             if p == "/api/wifi/import-host":
                 return self._json(200, nm.import_host_wifi_profiles(body.get("ssids") or []))
+            if p == "/api/wifi/import-xml":
+                return self._json(200, nm.import_windows_wifi_xmls(body.get("files") or []))
             if p == "/api/wifi/host-profile":
                 return self._json(200, nm.get_host_wifi_profile(body.get("ssid", "")))
             if p == "/api/export/usb":

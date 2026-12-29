@@ -604,6 +604,87 @@ def import_host_wifi_profiles(ssids):
     return res
 
 
+def parse_windows_wifi_xml(xml_text):
+    """Parse a Windows netsh WLANProfile XML (exported via `netsh wlan export profile key=clear`)."""
+    import xml.etree.ElementTree as ET
+    raw = (xml_text or "").lstrip("\ufeff").strip()
+    if not raw:
+        raise RuntimeError("Empty XML file.")
+    try:
+        root = ET.fromstring(raw)
+    except Exception as e:
+        raise RuntimeError(f"Invalid XML ({e})")
+
+    def _tag(el):
+        return el.tag.rsplit("}", 1)[-1].lower() if "}" in el.tag else el.tag.lower()
+
+    if _tag(root) != "wlanprofile":
+        raise RuntimeError("Not a Windows WLANProfile XML file.")
+
+    ssid = ""
+    auth_raw = ""
+    psk = ""
+    protected = False
+    use_onex = False
+    for el in root.iter():
+        t = _tag(el)
+        txt = (el.text or "").strip()
+        if t == "ssid":
+            for ch in el:
+                if _tag(ch) == "name" and (ch.text or "").strip():
+                    ssid = ch.text.strip()
+        elif t == "name" and not ssid and txt:
+            ssid = txt
+        elif t == "authentication" and txt:
+            auth_raw = txt.lower()
+        elif t == "useonex" and txt.lower() == "true":
+            use_onex = True
+        elif t == "protected" and txt.lower() == "true":
+            protected = True
+        elif t == "keymaterial" and txt:
+            psk = txt
+
+    if not ssid:
+        raise RuntimeError("No SSID found in XML.")
+    if use_onex or auth_raw in ("wpa2", "wpa", "wpa3ent", "wpa3ent192") or "enterprise" in auth_raw:
+        raise RuntimeError(f"'{ssid}' is WPA-Enterprise / 802.1X (not supported on boot sticks).")
+    if protected and psk:
+        raise RuntimeError(f"'{ssid}' key is DPAPI-encrypted; re-export with: netsh wlan export profile key=clear")
+
+    sec = "open"
+    if "wpa3" in auth_raw:
+        sec = "wpa3"
+    elif "wpa" in auth_raw or psk:
+        sec = "wpa2"
+    if sec != "open" and not psk:
+        raise RuntimeError(f"'{ssid}' has no passphrase in XML; re-export with key=clear.")
+    return {"ssid": ssid, "psk": psk, "security": sec}
+
+
+def import_windows_wifi_xmls(files):
+    """Import one or more Windows WLANProfile .xml files into stick-wifi.json."""
+    items = files or []
+    if not items:
+        raise RuntimeError("Select at least one Windows Wi-Fi .xml file.")
+    cur = load_stick_wifi(mask_psk=False)["networks"]
+    by_lower = {n["ssid"].lower(): n for n in cur}
+    imported = []
+    errors = []
+    for it in items:
+        fname = str((it or {}).get("filename") or "profile.xml")
+        xml_txt = str((it or {}).get("xml") or "")
+        try:
+            prof = parse_windows_wifi_xml(xml_txt)
+            by_lower[prof["ssid"].lower()] = prof
+            imported.append(prof["ssid"])
+        except Exception as e:
+            errors.append(f"{fname}: {e}")
+    res = _write_stick_wifi(list(by_lower.values()))
+    res["imported"] = imported
+    res["errors"] = errors
+    return res
+
+
 def apply_stick_wifi(json_path):
     """On Live USB boot, connect to the first matching/available SSID from P3/Wifi/stick-wifi.json."""
     if IS_WINDOWS or not json_path or not os.path.isfile(json_path):
