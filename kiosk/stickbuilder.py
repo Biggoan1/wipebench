@@ -946,17 +946,23 @@ def _stage_efi_boot(mnt1, mf, log_cb=None):
         log_cb("Pure-GRUB UEFI boot tree (EFI/Boot + boot/grub, zero WinPE) staged on P1.")
 
 
-def _stage_branding(mnt3, apply_brand=False, brand_profile="", log_cb=None):
-    """Copy selected organization branding profile to P3/Branding/ (None = leave stick generic)."""
+def _stage_branding(mnt3, apply_brand=False, brand_profile="", remove_if_none=False, log_cb=None):
+    """Copy selected organization branding profile to P3/Branding/, or remove when generic on upgrade."""
     pid = (brand_profile or "").strip() or ("active" if apply_brand else "")
+    dst = os.path.join(mnt3, "Branding")
     if not pid or pid.lower() in ("none", "generic"):
+        if remove_if_none and os.path.isdir(dst):
+            shutil.rmtree(dst, ignore_errors=True)
+            if log_cb:
+                log_cb("Removed existing organization branding (stick is now generic).")
         return False
     pdir = br.get_profile_dir(pid)
     if not pdir:
         if log_cb:
             log_cb(f"Branding profile '{pid}' not found or generic — skipping.")
         return False
-    dst = os.path.join(mnt3, "Branding")
+    if os.path.isdir(dst):
+        shutil.rmtree(dst, ignore_errors=True)
     os.makedirs(dst, exist_ok=True)
     for fn in ("brand.json", "logo.png", "logo.mime"):
         p = os.path.join(pdir, fn)
@@ -968,9 +974,20 @@ def _stage_branding(mnt3, apply_brand=False, brand_profile="", log_cb=None):
     return True
 
 
-def _stage_stick_wifi(mnt3, include_wifi=False, log_cb=None):
-    """Copy saved Boot Stick Wi-Fi config (stick-wifi.json) to P3/Wifi/stick-wifi.json."""
+def _stage_stick_wifi(mnt3, include_wifi=False, remove_if_false=False, log_cb=None):
+    """Copy saved Boot Stick Wi-Fi config (stick-wifi.json) to P3/Wifi/, or remove when unchecked on upgrade."""
+    dst_dir = os.path.join(mnt3, "Wifi")
+    dst_file = os.path.join(dst_dir, "stick-wifi.json")
     if not include_wifi:
+        if remove_if_false and os.path.isfile(dst_file):
+            try:
+                os.remove(dst_file)
+                if os.path.isdir(dst_dir) and not os.listdir(dst_dir):
+                    os.rmdir(dst_dir)
+                if log_cb:
+                    log_cb("Removed Boot Stick Wi-Fi config from stick.")
+            except OSError:
+                pass
         return False
     src = nm.stick_wifi_path()
     info = nm.load_stick_wifi(mask_psk=True)
@@ -978,9 +995,8 @@ def _stage_stick_wifi(mnt3, include_wifi=False, log_cb=None):
         if log_cb:
             log_cb("Boot Stick Wi-Fi requested but no networks are saved — skipping.")
         return False
-    dst_dir = os.path.join(mnt3, "Wifi")
     os.makedirs(dst_dir, exist_ok=True)
-    shutil.copy2(src, os.path.join(dst_dir, "stick-wifi.json"))
+    shutil.copy2(src, dst_file)
     if log_cb:
         ssids = ", ".join(n["ssid"] for n in info["networks"])
         log_cb(f"Staged Boot Stick Wi-Fi ({info['count']} network(s): {ssids}) -> P3/Wifi/stick-wifi.json")
@@ -1324,10 +1340,8 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
                 prog(92, f"Staging Custom Payload ({cp_id})")
                 _stage_custom_payload(pay_dir, mnt3, passphrase=custom_passphrase, payload_id=cp_id, log_cb=log)
 
-        if bp_id:
-            _stage_branding(mnt3, brand_profile=bp_id, log_cb=log)
-        if include_wifi:
-            _stage_stick_wifi(mnt3, include_wifi=True, log_cb=log)
+        _stage_branding(mnt3, apply_brand=bool(bp_id), brand_profile=bp_id, remove_if_none=True, log_cb=log)
+        _stage_stick_wifi(mnt3, include_wifi=include_wifi, remove_if_false=True, log_cb=log)
 
         _write_lock(mnt3, "payload", mf, variant, drivers_mode, skip_payload, use_custom)
         prog(96, "Syncing and unmounting partitions")
@@ -1620,10 +1634,8 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
             prog(94, f"Staging Custom Payload ({cp_id})")
             _stage_custom_payload(pay_dir, mnt3, passphrase=custom_passphrase, payload_id=cp_id, log_cb=log)
 
-        if bp_id:
-            _stage_branding(mnt3, brand_profile=bp_id, log_cb=log)
-        if include_wifi:
-            _stage_stick_wifi(mnt3, include_wifi=True, log_cb=log)
+        _stage_branding(mnt3, apply_brand=bool(bp_id), brand_profile=bp_id, remove_if_none=True, log_cb=log)
+        _stage_stick_wifi(mnt3, include_wifi=include_wifi, remove_if_false=True, log_cb=log)
 
         _write_lock(mnt3, "payload", mf, variant, drivers_mode, False, use_custom)
         prog(96, "Syncing and unmounting")
