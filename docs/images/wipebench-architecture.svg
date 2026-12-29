@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f1720"/>
+      <stop offset="100%" stop-color="#16212e"/>
+    </linearGradient>
+    <linearGradient id="tealGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0e5a8a"/>
+      <stop offset="100%" stop-color="#1c8cd1"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#226630"/>
+      <stop offset="100%" stop-color="#5ca332"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8a5a0b"/>
+      <stop offset="100%" stop-color="#d4931d"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4cb5f5"/>
+    </marker>
+    <filter id="shadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1120" height="520" rx="14" fill="url(#bgGrad)" stroke="#2c3a4a" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="44" fill="#eef4fa" font-size="22" font-weight="800" letter-spacing="0.2">WipeBench 3.0 — Zero-WinPE Single-Boot Architecture</text>
+  <text x="36" y="68" fill="#8fa3b8" font-size="13.5">One Debian 13 Linux boot handles NIST SP 800-88 Rev. 1 erasure, pure-Linux Windows 11 imaging, UEFI BCD, and multi-vendor drivers.</text>
+
+  <!-- Section 1 label -->
+  <text x="36" y="106" fill="#4cb5f5" font-size="12" font-weight="700" letter-spacing="1.2">1. SINGLE-BOOT FIELD PIPELINE (ZERO WINPE)</text>
+
+  <!-- Pipeline Boxes -->
+  <!-- Step 1 -->
+  <g filter="url(#shadow)">
+    <rect x="36" y="120" width="184" height="148" rx="10" fill="#1c2733" stroke="#2f9fe6" stroke-width="1.5"/>
+    <rect x="36" y="120" width="184" height="30" rx="10" fill="url(#tealGrad)"/>
+    <rect x="36" y="138" width="184" height="12" fill="url(#tealGrad)"/>
+    <text x="50" y="140" fill="#ffffff" font-size="12.5" font-weight="700">1. UEFI USB Boot</text>
+    <text x="50" y="172" fill="#e2ecf5" font-size="12" font-weight="600">Pure GRUB2 (P1)</text>
+    <text x="50" y="192" fill="#9fb2c5" font-size="11.5">• Auto Wipe + Win11</text>
+    <text x="50" y="210" fill="#9fb2c5" font-size="11.5">• Wipe Only</text>
+    <text x="50" y="228" fill="#9fb2c5" font-size="11.5">• Live Kiosk UI</text>
+    <text x="50" y="246" fill="#9fb2c5" font-size="11.5">• Install Linux Kiosk</text>
+  </g>
+  <line x1="220" y1="194" x2="248" y2="194" stroke="#4cb5f5" stroke-width="2.2" marker-end="url(#arrow)"/>
+
+  <!-- Step 2 -->
+  <g filter="url(#shadow)">
+    <rect x="254" y="120" width="234" height="148" rx="10" fill="#1c2733" stroke="#d4931d" stroke-width="1.5"/>
+    <rect x="254" y="120" width="234" height="30" rx="10" fill="url(#amberGrad)"/>
+    <rect x="254" y="138" width="234" height="12" fill="url(#amberGrad)"/>
+    <text x="268" y="140" fill="#ffffff" font-size="12.5" font-weight="700">2. NIST SP 800-88 Rev. 1 Erase</text>
+    <text x="268" y="172" fill="#e2ecf5" font-size="12" font-weight="600">Firmware Purge → Clear</text>
+    <text x="268" y="192" fill="#9fb2c5" font-size="11.5">• NVMe Sanitize / Format (Purge)</text>
+    <text x="268" y="210" fill="#9fb2c5" font-size="11.5">• 70s NVMe Write Zeroes (Frozen)</text>
+    <text x="268" y="228" fill="#9fb2c5" font-size="11.5">• ATA Sanitize / nwipe Policy</text>
+    <text x="268" y="246" fill="#8dc63f" font-size="11.5" font-weight="600">✓ 65× 1 MB verify + CSV/Cert</text>
+  </g>
+  <line x1="488" y1="194" x2="516" y2="194" stroke="#4cb5f5" stroke-width="2.2" marker-end="url(#arrow)"/>
+
+  <!-- Step 3 -->
+  <g filter="url(#shadow)">
+    <rect x="522" y="120" width="260" height="148" rx="10" fill="#1c2733" stroke="#2f9fe6" stroke-width="1.5"/>
+    <rect x="522" y="120" width="260" height="30" rx="10" fill="url(#tealGrad)"/>
+    <rect x="522" y="138" width="260" height="12" fill="url(#tealGrad)"/>
+    <text x="536" y="140" fill="#ffffff" font-size="12.5" font-weight="700">3. Pure-Linux Win11 Reimage</text>
+    <text x="536" y="172" fill="#e2ecf5" font-size="12" font-weight="600">No WinPE Required</text>
+    <text x="536" y="192" fill="#9fb2c5" font-size="11.5">• GPT: 260M ESP + 16M MSR + NTFS</text>
+    <text x="536" y="210" fill="#9fb2c5" font-size="11.5">• wimlib-imagex → install.wim</text>
+    <text x="536" y="228" fill="#9fb2c5" font-size="11.5">• python3-hivex BCD + efibootmgr</text>
+    <text x="536" y="246" fill="#9fb2c5" font-size="11.5">• Dell/HP/Lenovo/Surface/Getac INF</text>
+  </g>
+  <line x1="782" y1="194" x2="810" y2="194" stroke="#4cb5f5" stroke-width="2.2" marker-end="url(#arrow)"/>
+
+  <!-- Step 4 -->
+  <g filter="url(#shadow)">
+    <rect x="816" y="120" width="268" height="148" rx="10" fill="#1c2733" stroke="#5ca332" stroke-width="1.5"/>
+    <rect x="816" y="120" width="268" height="30" rx="10" fill="url(#greenGrad)"/>
+    <rect x="816" y="138" width="268" height="12" fill="url(#greenGrad)"/>
+    <text x="830" y="140" fill="#ffffff" font-size="12.5" font-weight="700">4. Sync, Power Off &amp; First Boot</text>
+    <text x="830" y="172" fill="#e2ecf5" font-size="12" font-weight="600">Ready for Delivery</text>
+    <text x="830" y="192" fill="#9fb2c5" font-size="11.5">• Evidence flushed to P3\Evidence\</text>
+    <text x="830" y="210" fill="#9fb2c5" font-size="11.5">• Auto power-off (5s cancel timer)</text>
+    <text x="830" y="228" fill="#9fb2c5" font-size="11.5">• First boot installs matched drivers</text>
+    <text x="830" y="246" fill="#9fb2c5" font-size="11.5">• Optional AES-256 Custom Payload</text>
+  </g>
+
+  <!-- Section 2: USB Partition Layout -->
+  <text x="36" y="308" fill="#4cb5f5" font-size="12" font-weight="700" letter-spacing="1.2">2. GPT USB STICK PARTITION LAYOUT</text>
+
+  <g filter="url(#shadow)">
+    <!-- Outer frame -->
+    <rect x="36" y="322" width="1048" height="96" rx="10" fill="#141c24" stroke="#334355" stroke-width="1.5"/>
+
+    <!-- P1 -->
+    <rect x="44" y="330" width="192" height="80" rx="7" fill="#1b354a" stroke="#2f9fe6" stroke-width="1.2"/>
+    <text x="58" y="352" fill="#6cc7ff" font-size="13" font-weight="800">P1 · WB_EFI</text>
+    <text x="58" y="370" fill="#dce8f2" font-size="11.5" font-weight="600">512 MiB · FAT32 ESP</text>
+    <text x="58" y="388" fill="#9fb2c5" font-size="11">Pure GRUB2 EFI + grub.cfg</text>
+    <text x="58" y="402" fill="#7c93aa" font-size="10.5">(zero WinPE bloat)</text>
+
+    <!-- P2 -->
+    <rect x="244" y="330" width="286" height="80" rx="7" fill="#2c2416" stroke="#d4931d" stroke-width="1.2"/>
+    <text x="258" y="352" fill="#f3be5a" font-size="13" font-weight="800">P2 · WIPEBENCHTUX</text>
+    <text x="258" y="370" fill="#dce8f2" font-size="11.5" font-weight="600">8 GiB · ext4 (raw linux-part.img)</text>
+    <text x="258" y="388" fill="#9fb2c5" font-size="11">Clean generic Debian 13 WipeBench OS</text>
+    <text x="258" y="402" fill="#7c93aa" font-size="10.5">nvme-cli · nwipe · wimlib · hivex · Kiosk UI</text>
+
+    <!-- P3 -->
+    <rect x="538" y="330" width="538" height="80" rx="7" fill="#172c1d" stroke="#5ca332" stroke-width="1.2"/>
+    <text x="552" y="352" fill="#9ce061" font-size="13" font-weight="800">P3 · WIPEBENCHNTFS</text>
+    <text x="552" y="370" fill="#dce8f2" font-size="11.5" font-weight="600">Remainder · NTFS Data, Drivers &amp; Evidence Partition</text>
+    <text x="552" y="388" fill="#9fb2c5" font-size="11">sources\install.wim · Drivers\&lt;Vendor&gt;\ + .generic\ · Tools\ · Evidence\ (preserved on upgrade)</text>
+    <text x="552" y="402" fill="#7c93aa" font-size="10.5">Optional: Branding\ (org logo/colors) · CustomJohn\ (decrypted on build from AES-256 .enc)</text>
+  </g>
+
+  <!-- Footer / Cross-Platform Kiosk Strip -->
+  <rect x="36" y="438" width="1048" height="58" rx="10" fill="#1a2430" stroke="#2f3f52" stroke-width="1.2"/>
+  <text x="56" y="463" fill="#eef4fa" font-size="13" font-weight="700">Unified Cross-Platform Kiosk UI (kiosk/station-web.py on :8080)</text>
+  <text x="56" y="483" fill="#9fb2c5" font-size="12">Windows 11 (Start-WipeBenchKiosk.ps1 · DISM · GitHub Releases / WSL2)   •   Dedicated Linux Kiosk Appliance   •   Live USB Boot</text>
+</svg>

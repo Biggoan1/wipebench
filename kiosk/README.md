@@ -2,6 +2,12 @@
 
 Cross-platform web appliance (`station-web.py` on `:8080`, Python 3.10+ stdlib-only on Windows, optional `python3-hivex`/`python3-yaml` on Linux).
 
+![WipeBench Kiosk — External Drive Dock Wipe (Tab 1)](../docs/images/kiosk-dock-wipe.png)
+
+![WipeBench Kiosk — Build USB Stick (Tab 2)](../docs/images/kiosk-build-stick.png)
+
+![WipeBench Kiosk — Logs, Wipe Policy and Organization Branding (Tab 5)](../docs/images/kiosk-settings-branding.png)
+
 ## Running the Kiosk
 
 - **Windows 11:** Run `powershell -ExecutionPolicy Bypass -File .\Start-WipeBenchKiosk.ps1` from repo root.

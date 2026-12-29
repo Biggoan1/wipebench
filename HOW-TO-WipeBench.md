@@ -2,6 +2,8 @@
 
 Quick field guide for wiping and reimaging laptops/desktops with WipeBench 3.0 (**Zero WinPE — single boot**).
 
+![WipeBench 3.0 Single-Boot Workflow and Partition Layout](docs/images/wipebench-architecture.svg)
+
 ---
 
 ## 1. Boot the Target PC from USB
@@ -52,3 +54,5 @@ Every WipeBench stick carries its PowerShell tooling under `WIPEBENCHNTFS\Tools\
 
 - **Windows Kiosk UI:** Run `powershell -ExecutionPolicy Bypass -File .\Start-WipeBenchKiosk.ps1` from a WipeBench checkout to upgrade sticks in place (preserving `Evidence\`), refresh `install.wim` from Microsoft, download new HP/Lenovo/Dell/Surface/Panasonic drivers, or update organization branding.
 - **Exporting Wipe Logs:** Plug a regular FAT32/exFAT/NTFS flash drive into a Kiosk and open **Tab 5 → Export Logs & Certificates to USB**.
+
+![WipeBench Kiosk — Build and Upgrade USB Sticks](docs/images/kiosk-build-stick.png)

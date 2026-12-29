@@ -4,6 +4,20 @@
 
 WipeBench 3.0 turns any USB NVMe/SSD into a self-contained field wipe & reimage appliance — and lets you build, brand, update, and manage sticks from **either a Windows PC or a dedicated Linux Kiosk** using the exact same web UI (`:8080`).
 
+![WipeBench 3.0 Zero-WinPE Single-Boot Architecture and USB Partition Layout](docs/images/wipebench-architecture.svg)
+
+---
+
+## Kiosk Web UI Screenshots
+
+### Build, Upgrade & Sync USB Sticks (Tab 2)
+![WipeBench Kiosk — Build Stick Tab](docs/images/kiosk-build-stick.png)
+
+### External NVMe / SATA Dock Wipe (Tab 1) & Multi-Vendor Drivers (Tab 3)
+| Dock Wipe (NIST SP 800-88 Rev. 1) | Multi-Vendor Driver Library |
+|---|---|
+| ![Dock Wipe Tab](docs/images/kiosk-dock-wipe.png) | ![Multi-Vendor Drivers Tab](docs/images/kiosk-drivers.png) |
+
 ---
 
 ## Highlights (v3.0.0)
@@ -21,12 +35,13 @@ WipeBench 3.0 turns any USB NVMe/SSD into a self-contained field wipe & reimage 
   - **Linux OS Image:** Download the latest clean, generic `linux-part.img` + pure-GRUB `efi/` directly from GitHub Releases (SHA-256 verified), OR build locally via WSL2 / Linux (`tools/build-linux-image.sh`).
   - **Windows 11 `install.wim`:** Download official Windows 11 Business Editions directly from Microsoft's Media Creation Tool feed (`LinkId=2156292`), SHA-1 verify, and export cleanly (`Index 5 = Pro`, `Index 9 = Pro for Workstations`) using built-in Windows `dism.exe` + `expand.exe` (or `wimlib-imagex` on Linux).
 - **Multi-Vendor Hardware Drivers + Custom Vendors:**
-  - Built-in live catalogs for **Dell**, **HP**, **Lenovo**, **Microsoft Surface**, and **Panasonic Toughbook** (`config/vendors.json`).
+  - Built-in support for **Dell**, **HP**, **Lenovo**, **Microsoft Surface**, **Panasonic Toughbook**, and **Getac** (`config/vendors.json`), with live official catalogs for Dell, HP, Lenovo, Surface, and Panasonic.
   - Automatic matching by SystemSKU, HP baseboard `SystemId`, Lenovo 4-char MTM prefix, `match-rules.json`, normalized model name, and dynamically built `.generic/<Vendor>` + `.generic/Common` tiers.
-  - Add any additional OEM (Getac, ASUS, Acer, Framework, etc.) or import local folders/archives (`.zip`, `.cab`, `.exe`, `.msi`, `.wim`) or direct URLs right from **Tab 3 → + Vendors / Import**.
-- **Built-In Organization Branding (`P3/Branding/`):**
-  - Customize organization name, app title, policy label, accent color, and logo in **Tab 5 → Organization Branding**.
-  - Keeps `linux-part.img` 100% generic; branding rides on `WIPEBENCHNTFS\Branding\` when you check **Apply Organization Branding**.
+  - Add any additional OEM (ASUS, Acer, Framework, etc.) or import local folders/archives (`.zip`, `.cab`, `.exe`, `.msi`, `.wim`) or direct URLs right from **Tab 3 → + Vendors / Import**.
+- **Multi-Profile Organization Branding (`P3/Branding/`):**
+  - Generic **WipeBench** by default (`None (Generic WipeBench)`). Create and manage multiple named branding profiles (organization name, app title, policy label, accent color, logo) in **Tab 5 → Organization Branding**, and select any profile from the **Organization Branding** dropdown on **Tab 2** when building or upgrading a stick.
+  - Keeps `linux-part.img` 100% generic; branding rides on `WIPEBENCHNTFS\Branding\` only when a profile is selected.
+- **Smart On-Screen Keyboard:** Automatically suppresses pop-up OSK when a physical QWERTY keyboard is connected (still auto-opens on touchscreen-only tablets, with a manual **⌨ Keyboard** toggle always available in the header).
 - **Multi-Payload AES-256 Custom Payload Builder:**
   - Create, unlock/edit, and manage **multiple named** AES-256-CBC (PBKDF2-SHA256 200k) encrypted provisioning payloads (`CustomPayload.tar.gz.enc` + `CustomPayloads/<name>.tar.gz.enc`) and pick any of them from the **Custom Payload** dropdown on Tab 2.
   - Configure Winget apps (quick checkboxes + arbitrary Winget package IDs), **OpenSSH Server (`sshd`)** + multi-key **Fleet SSH Public Keys**, Wi-Fi XML, Windows edition activation keys, local admin user, Unattend OOBE, and remote bootstrap scripts — decrypted directly onto the USB stick with zero plaintext on the builder host.
@@ -106,6 +121,8 @@ Hardware tested and used in daily WipeBench operations:
 - **M.2 NVMe & SATA USB Dock (`xiaobi Bi-MS02`, JMicron bridge):** [Amazon (B0FR46D1R2)](https://www.amazon.com/dp/B0FR46D1R2) — Supported natively by **Tab 1: Dock Wipe** for NVMe Sanitize/Format and SATA Sanitize/nwipe erasure.
 - **M.2 SATA (NGFF) to SATA III Adapter:** [Amazon (B07R6KNR4H)](https://www.amazon.com/dp/B07R6KNR4H) — Handy for wiping or formatting Dell BOSS / M.2 SATA drives through standard SATA docks.
 - **3D-Printed Tool-Free M.2 SATA Slide-Over Clip:** [hardware/3d-prints/m2-sata-clip/slide-over-clip.stl](hardware/3d-prints/m2-sata-clip/slide-over-clip.stl) (source: [m2_sata_clip.scad](hardware/3d-prints/m2-sata-clip/m2_sata_clip.scad)) — Support-free 1-piece slide-over retainer clip for the `B07R6KNR4H` M.2 SATA adapter so you can swap M.2 2280 SATA drives cleanly without tiny M2 screws.
+
+![3D-Printed M.2 SATA Slide-Over Retainer Clip on Blue Adapter PCB](docs/images/m2-sata-clip-render.png)
 
 ---
 
