@@ -30,7 +30,7 @@ WipeBench 3.0 turns any USB NVMe/SSD into a self-contained field wipe & reimage 
   - **Auto-Shutdown:** Completed auto-mode wipes sync and power off after a 5-second cancellable countdown.
 - **Runs the Same Kiosk UI on Windows & Linux:**
   - **Windows:** One-line automatic install & launch (works in both **Windows PowerShell 5.1** and **PowerShell 7 `pwsh`**): `irm https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.ps1 | iex` (installs to `C:\WipeBench`, creates the Desktop shortcut, sets up Python 3.10+ via `winget` or portable `bin\python\`, optionally offers WSL2, self-elevates, and opens Edge/Chrome in `--app` Kiosk mode).
-  - **Linux:** Dedicated Kiosk appliance (`systemd` + Chromium kiosk) or live USB boot (`WipeBench 2.0 - Live Kiosk`).
+  - **Linux:** One-line installer on Debian/Ubuntu/Fedora/Arch (`curl -fsSL https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.sh | sudo bash`) for a `systemd` Kiosk station on `:8080`, OR live USB boot (`WipeBench 2.0 - Live Kiosk`).
 - **1-Click OS Image Downloads (No Linux Box Required):**
   - **Linux OS Image:** Download the latest clean, generic `linux-part.img` + pure-GRUB `efi/` directly from GitHub Releases (SHA-256 verified), OR build locally via WSL2 / Linux (`tools/build-linux-image.sh`).
   - **Windows 11 `install.wim`:** Download official Windows 11 Business Editions directly from Microsoft's Media Creation Tool feed (`LinkId=2156292`), SHA-1 verify, and export cleanly (`Index 5 = Pro`, `Index 9 = Pro for Workstations`) using built-in Windows `dism.exe` + `expand.exe` (or `wimlib-imagex` on Linux).
@@ -78,6 +78,18 @@ Works in both **Windows PowerShell 5.1 (`powershell.exe`)** and **PowerShell 7+ 
 
 ## Quick Start (Linux Kiosk / Live USB)
 
+### Install on Any Linux Machine (One-Line Installer)
+
+Install dependencies, set up `/opt/wipebench-station`, and start the `wipebench-station` `systemd` service on `:8080`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.sh | sudo bash
+```
+
+*(Supports Debian/Ubuntu, Fedora/RHEL, and Arch. Set `WIPEBENCH_KIOSK_DISPLAY=1` to also enable a dedicated fullscreen `tty1` kiosk display.)*
+
+### Booting a WipeBench USB Stick
+
 - Boot any UEFI PC from a WipeBench 3.0 USB stick:
   - **Option 1 (`WipeBench 2.0 - Auto Wipe + Win11 Reimage`)**: Erases all internal drives, reimages Windows 11 with matched drivers, syncs, and shuts down cleanly. (Panasonic Toughbooks automatically default to Wipe-Only.)
   - **Option 2 (`WipeBench 2.0 - Wipe Only`)**: Erases all internal drives (no Windows install), logs results, syncs, and shuts down.
@@ -90,6 +102,7 @@ Works in both **Windows PowerShell 5.1 (`powershell.exe`)** and **PowerShell 7+ 
 
 ```text
 install.ps1                One-line Windows installer ('irm .../install.ps1 | iex', PS 5.1 + pwsh)
+install.sh                 One-line Linux installer ('curl -fsSL .../install.sh | sudo bash')
 Start-WipeBenchKiosk.ps1   Windows Kiosk launcher (PS 5.1 + pwsh, Python winget/bin, optional WSL2)
 config/
   vendors.json             Built-in vendor registry (Dell, HP, Lenovo, Microsoft, Panasonic)
