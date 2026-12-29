@@ -267,16 +267,24 @@ def detect_pack_vendor(folder_name, meta=None, drivers_root=None):
     return "Dell"
 
 
-def _extract_cab(cab_path, dest_dir):
+def _extract_cab(cab_path, dest_dir, expected_name=None):
     os.makedirs(dest_dir, exist_ok=True)
     if IS_WINDOWS:
-        # Windows expand.exe refuses to expand when source .cab resides inside dest_dir
+        # Windows expand.exe needs -R to preserve embedded filenames in single-file CABs,
+        # and refuses to expand into the same directory as the source .cab.
         tmp_out = tempfile.mkdtemp(prefix="wb-cab-", dir=os.path.dirname(os.path.abspath(dest_dir)))
         try:
-            subprocess.run(["expand.exe", "-F:*", cab_path, tmp_out], check=True, stdout=subprocess.DEVNULL)
+            if expected_name:
+                target_file = os.path.join(tmp_out, expected_name)
+                r = subprocess.run(["expand.exe", cab_path, target_file], capture_output=True)
+                if r.returncode != 0 or not os.path.isfile(target_file):
+                    subprocess.run(["expand.exe", "-R", "-F:*", cab_path, tmp_out], check=True, stdout=subprocess.DEVNULL)
+            else:
+                subprocess.run(["expand.exe", "-R", "-F:*", cab_path, tmp_out], check=True, stdout=subprocess.DEVNULL)
             for name in os.listdir(tmp_out):
                 src = os.path.join(tmp_out, name)
-                dst = os.path.join(dest_dir, name)
+                dst_name = expected_name if (expected_name and name.lower().endswith(".cab")) else name
+                dst = os.path.join(dest_dir, dst_name)
                 if os.path.isdir(dst):
                     shutil.rmtree(dst)
                 elif os.path.exists(dst):
@@ -484,7 +492,7 @@ def _load_dell_catalog(force=False, log_cb=None):
         if log_cb:
             log_cb("Downloading Dell DriverPackCatalog.cab ...")
         _http_get(DELL_CAT_URL, dest=cab_path, timeout=90)
-        _extract_cab(cab_path, CAT_DIR)
+        _extract_cab(cab_path, CAT_DIR, expected_name="DriverPackCatalog.xml")
     # Parse XML (strip namespaces cleanly)
     entries = []
     tree = ET.parse(xml_path)
@@ -724,7 +732,7 @@ def _load_hp_catalog(force=False, log_cb=None, url=HP_CAT_URL):
         if log_cb:
             log_cb("Downloading HP Client Driver Pack Catalog (.cab) ...")
         _http_get(url or HP_CAT_URL, dest=cab_path, timeout=90)
-        _extract_cab(cab_path, CAT_DIR)
+        _extract_cab(cab_path, CAT_DIR, expected_name="HPClientDriverPackCatalog.xml")
 
     tree = ET.parse(xml_path)
     root = tree.getroot()
