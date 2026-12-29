@@ -41,9 +41,36 @@ WINGET_CATALOG = [
 
 def slugify_payload_name(name):
     s = re.sub(r"[^a-z0-9\-_]+", "-", _ascii(name).strip().lower()).strip("-_")
-    if not s or s in ("default", "custompayload", "customjohn"):
+    if not s or s in ("default", "default-custom-payload"):
         return "default"
     return s[:48]
+
+
+def _names_map_path(pay_dir=PAYLOAD_DIR):
+    return os.path.join(pay_dir, "CustomPayloads", ".names.json")
+
+
+def _update_payload_name_map(pay_dir, set_slug=None, set_name=None, remove_slug=None):
+    p = _names_map_path(pay_dir)
+    data = {}
+    if os.path.isfile(p):
+        try:
+            raw = json.loads(open(p, "r", encoding="utf-8").read())
+            if isinstance(raw, dict):
+                data = raw
+        except Exception:
+            data = {}
+    if remove_slug:
+        for k in list(data.keys()):
+            if k.lower() == str(remove_slug).lower():
+                data.pop(k, None)
+    if set_slug and set_name:
+        data[str(set_slug).lower()] = str(set_name).strip()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, p)
 
 
 def payload_path_for_id(payload_id, pay_dir=PAYLOAD_DIR):
@@ -58,6 +85,7 @@ def delete_custom_payload(payload_id, pay_dir=PAYLOAD_DIR):
     if kind != "encrypted" or not os.path.isfile(path):
         raise RuntimeError(f"Encrypted payload '{payload_id}' not found.")
     os.remove(path)
+    _update_payload_name_map(pay_dir, remove_slug=payload_id)
     return {"ok": True, "deleted": payload_id}
 
 
@@ -800,17 +828,20 @@ def _add_bytes_to_tar(tf, arcname, data_bytes, mode=0o644):
 def build_encrypted_payload(
     cfg, passphrase, payload_name="", out_path=None, delete_plaintext=False,
     pay_dir=PAYLOAD_DIR, preserve_from_id="", preserve_passphrase="",
+    rename_from_id="", keep_extras=True,
 ):
     """Build custom provisioning payload and stream-encrypt (AES-256) with zero plaintext on disk.
 
     If preserving from an existing sealed archive (e.g. CustomJohn with personal Drivers/),
-    streams every non-UI-managed file/folder straight into the new encrypted archive losslessly.
+    streams every non-UI-managed file/folder straight into the new encrypted archive losslessly
+    when keep_extras=True. If rename_from_id points to a different file, removes the old archive
+    only after the new archive is written and passphrase-verified.
     """
     pw = passphrase or ""
     if len(pw) < 4:
         raise RuntimeError("Passphrase must be at least 4 characters.")
 
-    pname = _ascii(payload_name or cfg.get("payload_name") or "default").strip() or "default"
+    pname = _ascii(payload_name or cfg.get("payload_name") or "Default Custom Payload").strip() or "Default Custom Payload"
     if not out_path:
         out_path, slug = payload_path_for_id(pname, pay_dir=pay_dir)
     else:
@@ -819,17 +850,26 @@ def build_encrypted_payload(
     # Locate optional source archive to preserve non-managed files (e.g. CustomJohn/Drivers/)
     src_preserve_path = ""
     src_preserve_pw = preserve_passphrase or pw
-    if preserve_from_id:
-        pkind, ppath = sb._find_custom_payload(pay_dir, payload_id=preserve_from_id)
-        if pkind == "encrypted" and os.path.isfile(ppath):
-            src_preserve_path = ppath
-    elif os.path.isfile(out_path):
-        # Overwriting an existing archive with the same passphrase? Check if it decrypts so we never drop extras.
-        try:
-            sb.verify_custom_passphrase(src_preserve_pw, pay_dir=pay_dir, payload_id=slug)
-            src_preserve_path = out_path
-        except Exception:
-            src_preserve_path = ""
+    if keep_extras:
+        if preserve_from_id:
+            pkind, ppath = sb._find_custom_payload(pay_dir, payload_id=preserve_from_id)
+            if pkind == "encrypted" and os.path.isfile(ppath):
+                src_preserve_path = ppath
+        elif os.path.isfile(out_path):
+            # Overwriting an existing archive with the same passphrase? Check if it decrypts so we never drop extras.
+            try:
+                sb.verify_custom_passphrase(src_preserve_pw, pay_dir=pay_dir, payload_id=slug)
+                src_preserve_path = out_path
+            except Exception:
+                src_preserve_path = ""
+
+    old_rename_path = ""
+    old_rename_slug = ""
+    if rename_from_id:
+        rkind, rpath = sb._find_custom_payload(pay_dir, payload_id=rename_from_id)
+        if rkind == "encrypted" and os.path.isfile(rpath) and os.path.abspath(rpath) != os.path.abspath(out_path):
+            old_rename_path = rpath
+            old_rename_slug = rename_from_id
 
     wifi_ssid = _ascii(cfg.get("wifi_ssid") or "").strip()
     wifi_pass = _ascii(cfg.get("wifi_pass") or "")
@@ -849,7 +889,7 @@ def build_encrypted_payload(
         "enterprise": _clean_win_key(raw_keys.get("enterprise") or ""),
         "education": _clean_win_key(raw_keys.get("education") or ""),
     }
-    preserved_extras_hint = cfg.get("preserved_extras") if isinstance(cfg.get("preserved_extras"), list) else []
+    preserved_extras_hint = (cfg.get("preserved_extras") if isinstance(cfg.get("preserved_extras"), list) else []) if keep_extras else []
 
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     tmp_enc = out_path + ".tmp"
@@ -860,7 +900,7 @@ def build_encrypted_payload(
         meta = {
             "schema": 2,
             "payload_id": slug,
-            "payload_name": pname if slug != "default" else "Default Custom Payload",
+            "payload_name": pname,
             "wifi_ssid": wifi_ssid,
             "wifi_pass": wifi_pass,
             "script_url": script_url,
@@ -932,6 +972,16 @@ def build_encrypted_payload(
         os.replace(tmp_enc, out_path)
         sb.verify_custom_passphrase(pw, pay_dir=pay_dir, payload_id=slug)
 
+        # Persist exact display label and clean up old file if renamed
+        renamed_from = ""
+        if old_rename_path and os.path.isfile(old_rename_path):
+            try:
+                os.remove(old_rename_path)
+                renamed_from = old_rename_slug
+            except OSError:
+                pass
+        _update_payload_name_map(pay_dir, set_slug=slug, set_name=pname, remove_slug=renamed_from or None)
+
         if delete_plaintext:
             plain = os.path.join(pay_dir, ARCHIVE_FOLDER)
             if os.path.isdir(plain):
@@ -941,6 +991,7 @@ def build_encrypted_payload(
             "ok": True,
             "payload_id": slug,
             "payload_name": meta["payload_name"],
+            "renamed_from": renamed_from,
             "path": out_path,
             "size_kb": round(os.path.getsize(out_path) / 1024.0, 1),
             "size_mb": round(os.path.getsize(out_path) / (1024.0 * 1024.0), 2),

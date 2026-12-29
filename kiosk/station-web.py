@@ -1211,6 +1211,16 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       <textarea id="cb-custom-ps" data-osk="1" rows="3" placeholder="# Optional extra PowerShell commands run on first logon" style="width:100%;padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font-family:monospace;font-size:12px"></textarea>
     </div>
 
+    <div id="cb-extras-box" style="display:none;padding:10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border);margin-bottom:10px">
+      <label class="chk" style="padding:2px 4px;font-size:13px">
+        <input type="checkbox" id="cb-keep-extras" checked>
+        <span id="cb-extras-lbl">Keep preserved extra files in archive</span>
+      </label>
+      <div style="font-size:12px;color:var(--muted);margin-top:4px">
+        Extra folders (such as personal driver packs like <code>Drivers/PRIME_X570-PRO/</code>) are why this archive is large. Leave checked to keep them, or uncheck to save a lightweight scripts-only payload (~5 KB).
+      </div>
+    </div>
+
     <div style="padding:10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border);margin-bottom:10px">
       <div style="font-size:13px;font-weight:700;margin-bottom:6px">Encryption Passphrase (required to unlock when building sticks)</div>
       <div class="grid2" style="gap:8px">
@@ -1970,6 +1980,20 @@ let _cbUnlockedId = '';
 let _cbUnlockedPass = '';
 let _cbPreservedExtras = [];
 
+function updateCbExtrasBox(){
+  const box = document.getElementById('cb-extras-box');
+  const lbl = document.getElementById('cb-extras-lbl');
+  const chk = document.getElementById('cb-keep-extras');
+  if (!box || !lbl) return;
+  if (_cbPreservedExtras && _cbPreservedExtras.length) {
+    const desc = _cbPreservedExtras.map(e => `${e.name} (${e.mb} MB)`).join(', ');
+    lbl.textContent = `Keep extra files in archive: ${desc}`;
+    if (chk) chk.checked = true;
+    box.style.display = 'block';
+  } else {
+    box.style.display = 'none';
+  }
+}
 function onCbEditPick(){
   const esel = document.getElementById('cb-edit-select');
   const pid = esel ? esel.value : '';
@@ -1977,12 +2001,13 @@ function onCbEditPick(){
   const bd = document.getElementById('cb-btn-del');
   if (bl) bl.disabled = !pid;
   if (bd) bd.disabled = !pid;
-  if (!pid) { _cbUnlockedId = ''; _cbUnlockedPass = ''; _cbPreservedExtras = []; }
+  if (!pid) { _cbUnlockedId = ''; _cbUnlockedPass = ''; _cbPreservedExtras = []; updateCbExtrasBox(); }
 }
 function openCustomBuilder(){
   _cbUnlockedId = '';
   _cbUnlockedPass = '';
   _cbPreservedExtras = [];
+  updateCbExtrasBox();
   document.getElementById('cb-msg').innerHTML = '';
   document.getElementById('cb-enc-p1').value = '';
   document.getElementById('cb-enc-p2').value = '';
@@ -2017,7 +2042,8 @@ async function loadExistingCustom(){
     _cbUnlockedId = pid;
     _cbUnlockedPass = pw;
     _cbPreservedExtras = r.preserved_extras || m.preserved_extras || [];
-    document.getElementById('cb-name').value = m.payload_name || (pid === 'default' ? 'Default' : pid);
+    updateCbExtrasBox();
+    document.getElementById('cb-name').value = m.payload_name || (pid === 'default' ? 'Default Custom Payload' : pid);
     document.getElementById('cb-wifi-ssid').value = m.wifi_ssid || '';
     document.getElementById('cb-wifi-pass').value = m.wifi_pass || '';
     document.getElementById('cb-script-url').value = m.script_url || '';
@@ -2102,11 +2128,15 @@ async function saveCustomPayload(){
     custom_ps: document.getElementById('cb-custom-ps').value,
     preserved_extras: _cbPreservedExtras,
   };
-  const targetSlug = payload_name.toLowerCase().replace(/[^a-z0-9\-_]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
-  const exists = customPayloads.some(p => p.id === (targetSlug === 'default' || targetSlug === 'custompayload' ? 'default' : targetSlug));
-  if (exists && !confirm(`Overwrite existing encrypted custom payload "${payload_name}"?`)) return;
+  const keepExtras = !document.getElementById('cb-keep-extras') || document.getElementById('cb-keep-extras').checked;
+  const rawSlug = payload_name.toLowerCase().replace(/[^a-z0-9\-_]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  const targetSlug = (!rawSlug || rawSlug === 'default' || rawSlug === 'default-custom-payload') ? 'default' : rawSlug;
+  const renamingFrom = (_cbUnlockedId && _cbUnlockedId !== targetSlug) ? _cbUnlockedId : '';
+  const exists = customPayloads.some(p => p.id === targetSlug);
+  if (exists && targetSlug !== _cbUnlockedId && !confirm(`Overwrite existing encrypted custom payload "${payload_name}"?`)) return;
+  if (exists && targetSlug === _cbUnlockedId && !confirm(`Save updates to encrypted custom payload "${payload_name}"?`)) return;
   btn.disabled = true;
-  msg.innerHTML = _cbPreservedExtras.length
+  msg.innerHTML = (_cbPreservedExtras.length && keepExtras)
     ? '<span class="badge amber">Encrypting &amp; preserving extra files (AES-256 — large archives may take a moment)…</span>'
     : '<span class="badge amber">Encrypting custom payload (AES-256)…</span>';
   try {
@@ -2119,15 +2149,26 @@ async function saveCustomPayload(){
         payload_name,
         preserve_from_id: _cbUnlockedId,
         preserve_passphrase: _cbUnlockedPass,
+        rename_from_id: renamingFrom,
+        keep_extras: keepExtras,
       }),
     });
     const szLbl = (r.size_mb && r.size_mb >= 1) ? `${r.size_mb} MB` : `${r.size_kb} KB`;
     const presLbl = r.preserved_files ? ` · preserved ${r.preserved_files} extra file(s) (${r.preserved_mb} MB)` : '';
-    msg.innerHTML = `<span class="badge green">Sealed "${esc(r.payload_name)}" (${szLbl}${presLbl}) — available in Tab 2 Custom Payload dropdown!</span>`;
-    _cbUnlockedId = r.payload_id || _cbUnlockedId;
-    _cbUnlockedPass = p1;
+    const renLbl = r.renamed_from ? ` (renamed from ${r.renamed_from})` : '';
+    msg.innerHTML = `<span class="badge green">Sealed "${esc(r.payload_name)}"${esc(renLbl)} (${szLbl}${presLbl}) — available in Custom Payload dropdown!</span>`;
+    const nextId = r.payload_id || _cbUnlockedId;
+    const nextExtras = keepExtras ? _cbPreservedExtras : [];
     await loadSys();
     populateCustomPayloadSelects();
+    const esel = document.getElementById('cb-edit-select');
+    const bsel = document.getElementById('b-custom-select');
+    if (esel && nextId && Array.from(esel.options).some(o => o.value === nextId)) { esel.value = nextId; onCbEditPick(); }
+    if (bsel && nextId && Array.from(bsel.options).some(o => o.value === nextId)) { bsel.value = nextId; }
+    _cbUnlockedId = nextId;
+    _cbUnlockedPass = p1;
+    _cbPreservedExtras = nextExtras;
+    updateCbExtrasBox();
     setTimeout(() => { btn.disabled = false; }, 600);
   } catch(e) {
     msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
@@ -3373,6 +3414,8 @@ class Handler(BaseHTTPRequestHandler):
                     delete_plaintext=bool(body.get("delete_plaintext", False)),
                     preserve_from_id=body.get("preserve_from_id", ""),
                     preserve_passphrase=body.get("preserve_passphrase", ""),
+                    rename_from_id=body.get("rename_from_id", ""),
+                    keep_extras=bool(body.get("keep_extras", True)),
                 ))
             if p == "/api/custom/load":
                 return self._json(200, cp.load_encrypted_payload_meta(
