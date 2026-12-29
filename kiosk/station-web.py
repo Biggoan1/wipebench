@@ -26,6 +26,8 @@ import usbexport as ue
 import version as ver
 import wimmanager as wm
 
+IS_WINDOWS = (os.name == "nt")
+
 DOCK_LOCK = threading.Lock()
 DOCK_STATE = {"phase": "idle", "pct": 0, "step": "", "last": None, "error": ""}
 DOCK_DRIVE = {"key": None, "info": None}
@@ -282,13 +284,14 @@ def git_self_update(force=False):
         py_files = [os.path.join(kiosk_src, f) for f in os.listdir(kiosk_src) if f.endswith(".py")]
         sh_files = [os.path.join(kiosk_src, f) for f in os.listdir(kiosk_src) if f.endswith(".sh") or f == "wipebench-kiosk"]
         if py_files:
-            c = subprocess.run(["python3", "-m", "py_compile"] + py_files, capture_output=True, text=True)
+            c = subprocess.run([sys.executable, "-m", "py_compile"] + py_files, capture_output=True, text=True)
             if c.returncode != 0:
                 raise RuntimeError(f"Python syntax check failed: {(c.stderr or c.stdout).strip()[:160]}")
-        for sf in sh_files:
-            c = subprocess.run(["bash", "-n", sf], capture_output=True, text=True)
-            if c.returncode != 0:
-                raise RuntimeError(f"Shell syntax check failed ({os.path.basename(sf)}): {(c.stderr or c.stdout).strip()[:160]}")
+        if not IS_WINDOWS and shutil.which("bash"):
+            for sf in sh_files:
+                c = subprocess.run(["bash", "-n", sf], capture_output=True, text=True)
+                if c.returncode != 0:
+                    raise RuntimeError(f"Shell syntax check failed ({os.path.basename(sf)}): {(c.stderr or c.stdout).strip()[:160]}")
 
         # Copy verified files into app_dir (never touching /etc/wipebench-kiosk/ branding)
         updated = 0
@@ -314,14 +317,14 @@ def git_self_update(force=False):
             shutil.copy2(wk, "/usr/local/bin/wipebench-kiosk")
             os.chmod("/usr/local/bin/wipebench-kiosk", 0o755)
 
-        # Auto-patch local linux-part.img / .outside if present so Upgrade Stick gets the new version immediately
+        # Auto-patch local linux-part.img / .outside on Linux Kiosk so Upgrade Stick gets the new version immediately
         images_patched = False
         patch_sh = os.path.join(app_dir, "patch-live-kiosk.sh")
         has_imgs = any(
             os.path.isfile(os.path.join(sb.IMAGE_ROOT, fn))
             for fn in ("linux-part.img", "linux-part.img.outside")
         )
-        if has_imgs and os.path.isfile(patch_sh):
+        if (not IS_WINDOWS) and has_imgs and os.path.isfile(patch_sh):
             pr = subprocess.run([patch_sh, "--skip-apt"], capture_output=True, text=True, timeout=240)
             images_patched = (pr.returncode == 0)
 
@@ -329,7 +332,7 @@ def git_self_update(force=False):
         return {
             "ok": True,
             "status": "updated",
-            "restarting": True,
+            "restarting": not IS_WINDOWS,
             "repo": url,
             "branch": branch,
             "commit": commit,
@@ -337,14 +340,18 @@ def git_self_update(force=False):
             "previous_version": ver.VERSION_STR,
             "new_version": new_ver,
             "images_patched": images_patched,
-            "message": f"Updated {ver.VERSION_STR} → {new_ver} ({commit})",
+            "message": (
+                f"Updated {ver.VERSION_STR} → {new_ver} ({commit})"
+                + ("" if not IS_WINDOWS else " — relaunch Start-WipeBenchKiosk.ps1 to reload")
+            ),
         }
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def sys_info():
-    du = shutil.disk_usage("/")
+    du_target = sb.IMAGE_ROOT if os.path.exists(sb.IMAGE_ROOT) else ("C:\\" if IS_WINDOWS else "/")
+    du = shutil.disk_usage(du_target)
     net = nm.get_status()
     vendor, model, serial = dw.host_info()
     cert_count = 0
@@ -352,6 +359,9 @@ def sys_info():
         cert_count = sum(1 for f in os.listdir(dw.CERT_DIR) if os.path.isfile(os.path.join(dw.CERT_DIR, f)))
     return {
         "hostname": socket.gethostname(),
+        "is_windows": IS_WINDOWS,
+        "wsl_available": sb.wsl_available() if IS_WINDOWS else False,
+        "image_root": sb.IMAGE_ROOT,
         "version": ver.VERSION,
         "build": ver.BUILD,
         "version_str": ver.VERSION_STR,
@@ -666,16 +676,30 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         </div>
       </div>
     </div>
-    <div class="card">
-      <h2>
-        <span>Windows 11 Image (install.wim)</span>
-        <div class="row">
-          <button class="btn sm" onclick="checkMsWim()">Check Microsoft</button>
-          <button class="btn sm primary" id="btn-dl-wim" onclick="downloadMsWim()">Download Latest from Microsoft</button>
-        </div>
-      </h2>
-      <div id="wim-info" style="font-size:14px;color:var(--muted)">Loading install.wim info…</div>
-      <div id="wim-ms" style="margin-top:6px;font-size:14px"></div>
+    <div class="grid2">
+      <div class="card">
+        <h2>
+          <span>Windows 11 Image (install.wim)</span>
+          <div class="row">
+            <button class="btn sm" onclick="checkMsWim()">Check Microsoft</button>
+            <button class="btn sm primary" id="btn-dl-wim" onclick="downloadMsWim()">Download Latest</button>
+          </div>
+        </h2>
+        <div id="wim-info" style="font-size:14px;color:var(--muted)">Loading install.wim info…</div>
+        <div id="wim-ms" style="margin-top:6px;font-size:14px"></div>
+      </div>
+      <div class="card">
+        <h2>
+          <span>Linux OS Image (linux-part.img + EFI)</span>
+          <div class="row">
+            <button class="btn sm" onclick="checkLinuxRelease()">Check Release</button>
+            <button class="btn sm primary" id="btn-dl-linux" onclick="downloadLinuxRelease()">Download Latest</button>
+            <button class="btn sm amber" id="btn-build-wsl" onclick="buildLinuxWsl()">Build via WSL2</button>
+          </div>
+        </h2>
+        <div id="linux-info" style="font-size:14px;color:var(--muted)">Loading Linux OS image info…</div>
+        <div id="linux-rel" style="margin-top:6px;font-size:14px"></div>
+      </div>
     </div>
     <div class="card" id="card-build-log">
       <h2><span>Job Progress</span><span class="badge" id="j-status-b">idle</span></h2>
@@ -1129,7 +1153,7 @@ function showTab(id, btn){
   document.getElementById('tab-'+id).classList.add('active');
   if(btn) btn.classList.add('active');
   if(id==='pc') loadPcInfo();
-  if(id==='build') { loadDisks(); loadWimInfo(); }
+  if(id==='build') { loadDisks(); loadWimInfo(); loadLinuxStatus(); }
   if(id==='drivers') loadDrivers(false);
   if(id==='network') loadNet();
   if(id==='history') { loadSys(); loadLog(); loadUsbExport(); }
@@ -1727,6 +1751,64 @@ async function downloadMsWim(){
   } catch(e){ alert(e.message); }
 }
 
+async function loadLinuxStatus(checkRemote){
+  const el = document.getElementById('linux-info');
+  const relEl = document.getElementById('linux-rel');
+  const btnWsl = document.getElementById('btn-build-wsl');
+  if(!el) return;
+  try {
+    const s = await api('/api/linux/status' + (checkRemote ? '?remote=1' : ''));
+    const imgBadge = s.has_linux_img
+      ? `<span class="badge green">linux-part.img ${s.linux_img_gb} GB</span>`
+      : `<span class="badge red">linux-part.img missing</span>`;
+    const efiBadge = s.has_efi
+      ? `<span class="badge green">EFI GRUB OK</span>`
+      : `<span class="badge amber">EFI missing</span>`;
+    const verTxt = s.version ? `<b>v${esc(s.version)}</b>` : '<b>Local image</b>';
+    const shaTxt = s.linux_sha256 ? ` · SHA ${esc(s.linux_sha256)}…` : '';
+    el.innerHTML = `<div class="row">${verTxt} ${imgBadge} ${efiBadge}<span style="font-size:12px;color:var(--muted)">${shaTxt}</span></div>`;
+    if(btnWsl){
+      if(s.is_windows){
+        btnWsl.textContent = s.wsl_available ? 'Build via WSL2' : 'WSL2 Not Installed';
+        btnWsl.title = s.wsl_available ? 'Build a fresh clean Debian 13 WipeBench image locally inside WSL2' : 'Run Start-WipeBenchKiosk.ps1 to install WSL2, or use Download Latest';
+      } else {
+        btnWsl.textContent = 'Build Locally';
+      }
+    }
+    if(checkRemote && relEl){
+      if(s.remote && s.remote.tag){
+        const a = (s.remote.assets||{})['linux-part.img.tar.zst'] || (s.remote.assets||{})['linux-part.img.zst'] || {};
+        relEl.innerHTML = `<span class="badge teal">GitHub Latest: ${esc(s.remote.tag)} (${esc(s.remote.published_at)})${a.size_mb ? ' · ' + a.size_mb + ' MB compressed' : ''}</span>`;
+      } else if(s.remote_error){
+        relEl.innerHTML = `<span class="badge amber">GitHub check: ${esc(s.remote_error)}</span>`;
+      } else {
+        relEl.innerHTML = '<span class="badge amber">No GitHub release published yet.</span>';
+      }
+    }
+  } catch(e){ el.textContent = e.message; }
+}
+async function checkLinuxRelease(){
+  const relEl = document.getElementById('linux-rel');
+  if(relEl) relEl.innerHTML = '<span class="badge amber">Checking GitHub Releases…</span>';
+  await loadLinuxStatus(true);
+}
+async function downloadLinuxRelease(){
+  if(!confirm('Download the latest clean generic WipeBench Linux OS image + pure-GRUB EFI tree from GitHub Releases and verify SHA-256 checksums?')) return;
+  try {
+    await api('/api/linux/download', {method:'POST'});
+    pollJob();
+    scrollToBuildLog();
+  } catch(e){ alert(e.message); }
+}
+async function buildLinuxWsl(){
+  if(!confirm('Build a fresh clean Debian 13 WipeBench Linux OS image locally via tools/build-linux-image.sh (takes ~5-10 min)?')) return;
+  try {
+    await api('/api/linux/build-wsl', {method:'POST'});
+    pollJob();
+    scrollToBuildLog();
+  } catch(e){ alert(e.message); }
+}
+
 // --- DRIVERS ---
 let vendorsCache = [];
 async function loadVendors(){
@@ -2223,11 +2305,16 @@ async function pollJob(){
     document.getElementById('btn-sync').disabled = j.running;
     const bu = document.getElementById('btn-upgrade'); if(bu) bu.disabled = j.running;
     const bw = document.getElementById('btn-dl-wim'); if(bw) bw.disabled = j.running;
+    const bl = document.getElementById('btn-dl-linux'); if(bl) bl.disabled = j.running;
+    const bwsl = document.getElementById('btn-build-wsl'); if(bwsl) bwsl.disabled = j.running;
     if (lastJobRunning && !j.running) {
       if (j.kind === 'upgrade' || j.kind === 'build' || j.kind === 'sync') {
         loadDisks();
-      } else if (j.kind === 'wim' && typeof loadWimInfo === 'function') {
+      } else if ((j.kind === 'wim' || j.kind === 'wim_update') && typeof loadWimInfo === 'function') {
         loadWimInfo();
+      } else if ((j.kind === 'linux_dl' || j.kind === 'linux_build') && typeof loadLinuxStatus === 'function') {
+        loadLinuxStatus(false);
+        loadSys();
       } else if ((j.kind === 'generic' || j.kind === 'drivers' || j.kind === 'driver_dl' || j.kind === 'driver_batch' || j.kind === 'driver_import') && typeof loadDrivers === 'function') {
         loadDrivers(true);
       }
@@ -2236,9 +2323,20 @@ async function pollJob(){
     lastJobKind = j.kind || '';
   } catch(e){}
 }
+let winInitDone = false;
 async function loadSys(){
   try {
     const s = await api('/api/system');
+    if (s.is_windows && !winInitDone) {
+      winInitDone = true;
+      const nn = document.getElementById('nav-network');
+      if (nn) nn.style.display = 'none';
+      const pd = document.getElementById('p-dock');
+      if (pd) { pd.textContent = 'Windows Kiosk Builder'; pd.className = 'pill ok'; }
+      const db = document.getElementById('dock-body');
+      if (db) db.innerHTML = '<div class="alert info"><b>Windows Kiosk Mode</b> — Use <b>2. Build Stick</b>, <b>3. Drivers</b>, and <b>5. Logs &amp; Kiosk</b> (Branding) here. Boot any WipeBench USB stick into <b>Live Kiosk</b> mode for JMicron NVMe/SATA Dock Wipe.</div>';
+      showTab('build', document.getElementById('nav-build'));
+    }
     document.getElementById('p-disk').textContent = `Free: ${s.disk_free_gb} / ${s.disk_total_gb} GB`;
     const pm = document.getElementById('p-model');
     if(pm && s.host_model) pm.textContent = s.host_model;
@@ -2512,6 +2610,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, wm.current_wim_info())
             if p == "/api/wim/check":
                 return self._json(200, wm.check_microsoft_latest())
+            if p == "/api/linux/status":
+                return self._json(200, sb.linux_image_status(check_remote=(qs.get("remote", ["0"])[0] == "1")))
             if p == "/api/job":
                 with JOB_LOCK:
                     out = dict(JOB_STATE)
@@ -2753,6 +2853,20 @@ class Handler(BaseHTTPRequestHandler):
                     lambda: wm.download_and_update_wim(log_cb=_job_log, progress_cb=_job_prog),
                 )
                 return self._json(200, {"ok": True})
+            if p == "/api/linux/download":
+                _start_job(
+                    "linux_dl",
+                    "Download Latest Linux OS Image + EFI from GitHub Release",
+                    lambda: sb.download_linux_release(log_cb=_job_log, progress_cb=_job_prog),
+                )
+                return self._json(200, {"ok": True})
+            if p == "/api/linux/build-wsl":
+                _start_job(
+                    "linux_build",
+                    "Build Clean Generic Linux OS Image Locally",
+                    lambda: sb.build_linux_wsl(log_cb=_job_log, progress_cb=_job_prog),
+                )
+                return self._json(200, {"ok": True})
             if p == "/api/system/wipe-policy":
                 return self._json(200, dw.save_wipe_policy(
                     firmware_purge_first=bool(body.get("firmware_purge_first", True)),
@@ -2772,14 +2886,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, br.reset_brand())
             if p == "/api/system/git-update":
                 res = git_self_update(force=bool(body.get("force", False)))
-                if res.get("restarting"):
+                if res.get("restarting") and not IS_WINDOWS:
                     threading.Timer(1.5, lambda: subprocess.run(["systemctl", "restart", "wipebench-station"])).start()
                 return self._json(200, res)
             if p == "/api/system/reboot":
-                threading.Timer(1.0, lambda: subprocess.run(["systemctl", "reboot"])).start()
+                if IS_WINDOWS:
+                    threading.Timer(1.0, lambda: subprocess.run(["shutdown.exe", "/r", "/t", "2"])).start()
+                else:
+                    threading.Timer(1.0, lambda: subprocess.run(["systemctl", "reboot"])).start()
                 return self._json(200, {"ok": True})
             if p in ("/api/system/poweroff", "/api/system/shutdown"):
-                threading.Timer(1.0, lambda: (subprocess.run(["sync"], check=False), subprocess.run(["systemctl", "poweroff"]))).start()
+                if IS_WINDOWS:
+                    threading.Timer(1.0, lambda: subprocess.run(["shutdown.exe", "/s", "/t", "2"])).start()
+                else:
+                    threading.Timer(1.0, lambda: (subprocess.run(["sync"], check=False), subprocess.run(["systemctl", "poweroff"]))).start()
                 return self._json(200, {"ok": True})
             return self._json(404, {"error": "Not found"})
         except Exception as e:

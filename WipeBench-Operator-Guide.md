@@ -1,161 +1,92 @@
-# WipeBench — Operator Guide
+# WipeBench 3.0 Operator Guide
 
-**What it is:** a USB stick that wipes every drive in a machine to a certified standard and,
-if you want, reloads Windows 11 with the right drivers — hands-off. Plug it in, boot it,
-walk away.
-
-This guide is for the person **running** the stick at the bench. For how the stick is built
-or how to change what it does, see the engineering README in the WipeBench repo instead.
+Comprehensive guide for building, branding, updating, and operating a WipeBench 3.0 fleet from Windows or Linux.
 
 ---
 
-## Before you start
+## 1. Architecture Overview
 
-- **The stick protects itself.** It refuses to wipe its own USB drive, no matter what.
-  You cannot accidentally erase the stick by picking the wrong disk — there is no disk
-  picker; it always wipes the internal drive(s) of the machine it's plugged into.
-- **Every internal drive gets wiped.** If the target machine has more than one internal
-  drive, all of them are erased. Don't plug it into a machine with a drive you need to keep.
-- **Don't unplug or power off mid-wipe.** Let it finish and reboot on its own. Pulling power
-  during an erase can leave a drive in a bad state.
-- **Confirm it's the right disk model plugged in.** WipeBench works on Dell, Panasonic
-  Toughbook, and Microsoft Surface out of the box (see [Vendor differences](#vendor-differences)
-  below). Anything else still gets wiped, just without the BIOS-password and driver
-  automation.
+WipeBench 3.0 eliminates WinPE completely. A single Debian 13 Linux partition (`P2`) handles:
+- Internal disk sanitization (NIST SP 800-88 Rev. 1 Purge & Clear)
+- Pure-Linux Windows 11 deployment (`wimlib-imagex` + `python3-hivex` UEFI BCD + `efibootmgr`)
+- Hardware driver staging across **Dell, HP, Lenovo, Microsoft Surface, Panasonic, and user-added OEMs**
+- Interactive touchscreen/desktop Kiosk UI (`station-web.py` on `:8080`)
+
+The same `kiosk/station-web.py` application also runs natively on **Windows 11** via `Start-WipeBenchKiosk.ps1`, so operators have one consistent workflow across Windows builder PCs and dedicated Linux Kiosk stations.
 
 ---
 
-## Quick start (the normal case)
+## 2. Setting Up a Windows Builder / Kiosk
 
-1. Plug the stick into the machine. Power on and tap the boot-menu key (varies by
-   manufacturer — F12 on Dell) to boot from USB, or set USB first in the boot order.
-2. A menu appears. Leave it on the **default, highlighted entry** and let it time out
-   (or press Enter) — this is full Auto mode.
-3. A **10-second countdown** shows on screen. Do nothing and let it run out. (See
-   [Manual mode](#manual-mode--pause-before-anything-happens) if you need to abort.)
-4. The tool works through, in order:
-   - Clears the BIOS/setup password (Dell only)
-   - Erases every internal drive
-   - Reboots automatically
-   - Reloads Windows 11 with the correct drivers for that model
-5. When it's done, the machine boots into a fresh, unactivated-looking Windows setup
-   screen. That's the sign it's finished successfully — **do not click through OOBE**;
-   the machine is ready for the next stage of the surplus process as-is.
-
-That's the whole job for the vast majority of machines. Everything below is reference for
-the cases that aren't the default.
+1. Clone the repository to your Windows 11 workstation (e.g. `C:\WipeBench`).
+2. Launch PowerShell (normal or elevated — the script self-elevates):
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\Start-WipeBenchKiosk.ps1
+   ```
+3. **First-run wizard:**
+   - **Python 3.10+:** If missing or older, choose `[1]` to install/upgrade Python 3.12 via `winget`, OR `[2]` for an isolated portable Python install inside `<RepoRoot>\bin\python\` (zero system changes).
+   - **WSL2 (optional):** Only required if you want to build custom Debian 13 Linux images locally (`tools/build-linux-image.sh`). If you plan to download prebuilt clean images from GitHub Releases, skip WSL2.
+4. **Master image directory:** Defaults to `C:\WipeBenchImages` (override with `-ImageRoot D:\WipeBenchImages`).
+   - **Tab 2 → Linux OS Image → Download Latest:** Downloads `linux-part.img.tar.zst`, `efi.tar.gz`, `wipebench-image.json`, and `SHA256SUMS.txt` from GitHub Releases, verifies SHA-256 of every file, and extracts using built-in Windows 11 `tar.exe` (native `libzstd`).
+   - **Tab 2 → Windows 11 Image → Download Latest:** Downloads the official Microsoft Business Editions ESD (`LinkId=2156292`), verifies SHA-1, and exports `payload\sources\install.wim` via built-in `dism.exe` (`Index 5 = Pro`, `Index 9 = Pro for Workstations`).
 
 ---
 
-## The boot menu, explained
+## 3. Managing Multi-Vendor Drivers (Tab 3)
 
-| Menu entry | What it does | When to use it |
+WipeBench ships with declarative vendor support in `config/vendors.json`:
+
+| Vendor | Live Catalog | Automatic Match Keys |
 |---|---|---|
-| **WinPE - Windows Deployment** *(default)* | Full Auto mode — wipe, then reimage | Normal intake. Just let it boot. |
-| **WipeBench - Auto-Wipe** | Same wipe as above, but **stops after erasing** — no reimage | The machine is being scrapped/recycled, not resold, and doesn't need Windows put back on |
-| **WipeBench - Linux Manual Mode** | Boots to a Linux desktop and **takes no destructive action at all** | You need to inspect the machine, check a serial number, or the automation isn't behaving as expected |
-| Reboot / Power Off | Exactly what it says | — |
+| **Dell** | `DriverPackCatalog.cab` | DMI `SystemSKU` (`sku-index.json`), model name, `.generic/Dell` |
+| **HP** | `HPClientDriverPackCatalog.cab` | DMI Baseboard `SystemId` (4-hex e.g. `896D`), model name, `.generic/HP` |
+| **Lenovo** | `catalogv2.xml` | 4-char Machine Type prefix (`21KC` from model or `LENOVO_MT_21KC`), model name, `.generic/Lenovo` |
+| **Microsoft Surface** | Community OSD Surface JSON + live MSI resolver | `match-rules.json`, model name, `.generic/Microsoft` |
+| **Panasonic** | Toughbook Enterprise CAB catalog | Baseboard (`CF33-4`, `FZ55-2`), `match-rules.json`, `.generic/Panasonic` |
+| **Custom OEMs** | User-configured JSON feed or manual import | `Drivers/custom-vendors.json` + `Drivers/match-rules.json` + `.generic/<Vendor>` |
 
-### Manual mode — pause before anything happens
-If you're not sure about a machine, or you just want to look before anything gets erased,
-pick **"WipeBench - Linux Manual Mode"**. It boots to a desktop and does nothing on its
-own — no wipe, no BIOS changes, nothing. From there you can open a terminal to check disk
-info, or just reboot back into the normal menu when you're ready.
+### Adding a New Hardware Vendor or Driver Pack
+1. Open **Tab 3 → + Vendors / Import**.
+2. To register a new vendor (e.g. `Getac`, `ASUS`, `Framework`), enter its **Vendor Name**, comma-separated **DMI match strings**, and optional **JSON Catalog URL**, then click **Save Vendor** (stored in `Drivers/custom-vendors.json` so git updates never overwrite it).
+3. To import a driver pack for any vendor, fill in **Vendor**, **Model Name**, **Source** (local folder, `.zip`, `.cab`, `.exe`, `.msi`, `.wim`, or direct `https://` URL), optional **SKUs**, and optional **Auto-Match Wildcard** (writes to `Drivers/match-rules.json`).
+4. Click **Rebuild .generic** to refresh `.generic/Common` and `.generic/<Vendor>` fallback packs dynamically across every installed vendor.
 
----
-
-## What "erased" means
-
-Every drive is sanitized to **NIST SP 800-88** standards before Windows ever touches it:
-
-- **NVMe / SSD drives** use the drive's own built-in secure-erase command
-  (cryptographic erase where the drive supports it). This is a **Purge**-level erase —
-  the strongest category in the standard.
-- **Older SATA / spinning drives** get a certified single-pass overwrite (Active@ KillDisk,
-  method 18). This is a **Clear**-level erase, which is the accepted standard for
-  encrypted drives per our security team's guidance.
-- If a drive's fast erase command fails for any reason, WipeBench automatically falls back
-  to the overwrite method — nothing is left half-erased or skipped.
-
-You don't need to pick a method or configure anything; the tool decides per-drive
-automatically based on what kind of drive it finds.
+> When a specific model pack matches a target PC, WipeBench stages **only** that model pack (never appending `.generic/Common`).
 
 ---
 
-## Evidence — what gets recorded
+## 4. Organization Branding (Tab 5)
 
-Every wipe writes a row to a log file that stays **on the stick** (not on the machine being
-wiped): timestamp, the machine's make/model/serial, the drive's model/serial/size, which
-erase technique ran, and whether it succeeded.
-
-- **This accumulates across every machine you wipe** with that stick — it doesn't reset.
-- **Periodically hand off the stick (or copy the log off it)** so the records make it into
-  the surplus system's Data Destruction Certificates. A log that only ever lives on the
-  stick isn't backed up anywhere else.
-- If something looks wrong with a specific wipe, the full console output for that machine
-  is saved alongside the log, named by that machine's serial number — useful for
-  troubleshooting a specific unit later.
+WipeBench Linux images (`linux-part.img`) remain 100% generic. Branding is stored separately on the Kiosk (`C:\WipeBenchImages\branding\` on Windows, `/etc/wipebench-kiosk/` on Linux):
+1. Open **Tab 5 → Organization Branding**.
+2. Set **Organization Name**, **App Title**, **Policy Name**, optional **Accent Color**, and upload a **PNG/SVG/WebP Logo**.
+3. On **Tab 2 (Build Stick)**, check **Apply Organization Branding** when building or upgrading a stick.
+4. The Kiosk copies `brand.json` and `logo.png` to `WIPEBENCHNTFS\Branding\`. When that stick boots Live Kiosk or installs a new Linux Kiosk, the branding loads automatically.
 
 ---
 
-## Vendor differences
+## 5. Building, Upgrading & Syncing USB Sticks (Tab 2)
 
-| Vendor | BIOS password cleared? | Network/HTTP boot disabled? | Drivers on reimage? |
-|---|---|---|---|
-| **Dell** | ✅ Automatic | ✅ Automatic | ✅ Automatic, model-specific |
-| **Panasonic Toughbook** | ❌ Not automated — clear it by hand if needed | ❌ | ✅ Automatic, model-specific |
-| **Microsoft Surface** | N/A (no traditional BIOS password) | N/A | ✅ Automatic, model-specific |
-| **Anything else (whitebox, other OEMs)** | ❌ | ❌ | Best-effort — may reimage with no extra drivers if the model isn't in the library |
+- **BUILD NEW STICK:** Destroys target USB disk, creates GPT (`512 MiB WB_EFI` + `8 GiB Linux` + `WIPEBENCHNTFS`), flashes `linux-part.img`, copies pure-GRUB `efi/`, copies `install.wim`, `Tools/`, selected Drivers (`Full`, `Generic Only (~8 GB)`, or `Skip`), optional decrypted Custom Payload, and optional `Branding/`.
+- **UPGRADE STICK:** Preserves `WIPEBENCHNTFS\Evidence\`, checks `WIPEBENCH_USB.lock` (`linux_sha256` & version) before reflashing P2 (skipping the 8 GiB write if already current!), updates P1 pure-GRUB (removing legacy WinPE files), and mirrors `Tools/`, `Drivers/`, optional `install.wim`, and optional `Branding/`.
+- **SYNC DRIVERS ONLY:** Mirrors `Drivers/` (or `.generic/`) onto an existing stick without touching partitions or Linux.
 
-Every vendor still gets the full drive erase either way — the differences above are only
-about the BIOS-automation and driver-injection steps.
+### Command-Line Equivalent (Windows PowerShell 5.1)
+```powershell
+# Full build
+.\tools\Build-WipeBenchUSB.ps1 -DiskNumber 2 -ImageRoot C:\WipeBenchImages -ApplyBrand
 
----
+# In-place upgrade (skips 8 GiB Linux write if already up to date, preserves Evidence\)
+.\tools\Build-WipeBenchUSB.ps1 -DiskNumber 2 -ImageRoot C:\WipeBenchImages -UpgradeInPlace -Force
 
-## Troubleshooting
-
-**The machine boots straight to Windows setup with no drivers / no network / no touchpad**
-The driver library didn't have a match for that exact model. This is rare but happens with
-brand-new hardware the library hasn't caught up to yet. Note the exact model and let
-whoever maintains WipeBench know — the fix is usually a same-day driver-pack add, not a
-tool problem.
-
-**It rebooted into the BIOS/setup screen instead of continuing**
-This can happen on the very first boot after a wipe if the boot order needs a nudge. Enter
-the BIOS, confirm the internal drive shows up (it should now say "Windows Boot Manager" or
-similar), set it first in boot order, save, and let it continue. This is a one-time
-firmware quirk, not a sign anything went wrong with the erase.
-
-**The countdown ran out before I could react**
-That's normal — it's meant to. If you need to stop something from happening, reboot the
-machine immediately and pick **Linux Manual Mode** instead next time; nothing destructive
-happens until the countdown actually completes.
-
-**A drive's erase failed / says FAILED in the log**
-The machine will still reboot and continue automatically — WipeBench doesn't stop the
-whole process for one failed drive. Check the Evidence log for that machine afterward; a
-FAILED row means that specific drive needs manual attention (it may be dying, or DRM-locked
-in an unusual way) before the machine can be certified as sanitized. Don't resell it based
-on an automatic pass if the log shows a failure.
-
-**Nothing happens when I boot from the stick**
-Confirm the machine actually booted from USB (check the boot-menu key for that
-manufacturer) and that UEFI/legacy boot mode matches what the stick expects (UEFI). If it
-still won't boot, try a different USB port — some older machines are picky about which
-ports enumerate at boot.
+# Light stick (.generic fallback drivers only)
+.\tools\Build-WipeBenchUSB.ps1 -DiskNumber 2 -ImageRoot C:\WipeBenchImages -GenericDriversOnly
+```
 
 ---
 
-## What this tool will never do
+## 6. Wipe Policy & Custom Payloads
 
-- It will never touch its own USB drive.
-- It will never silently skip a drive — every drive gets a logged outcome, success or
-  failure.
-- It will never apply one person's personal software/settings to a team machine unless
-  that stick was specifically built to include them.
-
----
-
-*This is an operator's guide. For how WipeBench is built, how driver packs are managed, or
-how to build your own stick, see the engineering README that ships with the WipeBench
-source.*
+- **Wipe Method Policy (Tab 5):** Choose **Firmware Purge First → Overwrite Fallback** (recommended) or **Always Overwrite**, select the overwrite algorithm (`zero`, `one`, `random`, `dodshort`, `dod`, `ops2`, `gutmann`), and choose verification (`last`, `all`, `off`).
+- **Custom Payload Builder (Tab 2 → Build Custom Payload):** Builds an AES-256-CBC (PBKDF2-SHA256 200k) encrypted `CustomPayload.tar.gz.enc` containing `unattend.xml`, Wi-Fi XML, optional SSH public key, Windows edition product keys, winget app list, and optional remote bootstrap URL. Passphrase is verified before any disk is wiped and decrypted directly onto `P3` (zero plaintext on the Kiosk SSD).
+- **USB SMART Health:** Tab 2 displays wear `% used`, power-on hours, and temperature for idle, unmounted USB NVMe/SATA enclosures (strictly gated off while any build/sync job is running or partitions are mounted).

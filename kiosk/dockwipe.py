@@ -23,14 +23,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, "/usr/local/sbin")
 import jmnvme as j
 
-LOG_DIR = "/var/lib/dockwipe"
+IS_WINDOWS = (os.name == "nt")
+_IMG_ROOT = os.environ.get("WIPEBENCH_IMAGES", r"C:\WipeBenchImages" if IS_WINDOWS else "/srv/wipebench/images")
+LOG_DIR = os.path.join(_IMG_ROOT, "logs") if IS_WINDOWS else "/var/lib/dockwipe"
 LOG = os.path.join(LOG_DIR, "wipe-log.csv")
 CERT_DIR = os.path.join(LOG_DIR, "certificates")
 ATA_TEMP_PASS = "WipeBench"
-POLICY_PATHS = [
-    "/etc/wipebench-kiosk/wipe-policy.json",
-    os.path.join(LOG_DIR, "wipe-policy.json"),
-]
+POLICY_PATHS = (
+    [os.path.join(_IMG_ROOT, "config", "wipe-policy.json"), os.path.join(LOG_DIR, "wipe-policy.json")]
+    if IS_WINDOWS
+    else ["/etc/wipebench-kiosk/wipe-policy.json", os.path.join(LOG_DIR, "wipe-policy.json")]
+)
 
 OVERWRITE_METHODS = {
     "zero": {
@@ -168,7 +171,23 @@ def dt(path):
         return ""
 
 
+_WIN_HOST_CACHE = None
+
 def host_info():
+    global _WIN_HOST_CACHE
+    if IS_WINDOWS:
+        if _WIN_HOST_CACHE is None:
+            try:
+                ps = "$cs=Get-CimInstance Win32_ComputerSystem; $b=Get-CimInstance Win32_BIOS; ConvertTo-Json @($cs.Manufacturer,$cs.Model,$b.SerialNumber) -Compress"
+                raw = subprocess.check_output(
+                    ["powershell.exe", "-NoProfile", "-Command", ps],
+                    text=True, stderr=subprocess.DEVNULL, timeout=8,
+                ).strip()
+                arr = json.loads(raw)
+                _WIN_HOST_CACHE = (str(arr[0] or "Windows").strip(), str(arr[1] or "PC").strip(), str(arr[2] or "unknown").strip())
+            except Exception:
+                _WIN_HOST_CACHE = ("Windows", os.environ.get("COMPUTERNAME", "PC"), "unknown")
+        return _WIN_HOST_CACHE
     vendor = dt("/sys/class/dmi/id/sys_vendor")
     model = dt("/sys/class/dmi/id/product_name")
     serial = dt("/sys/class/dmi/id/product_serial")
@@ -179,6 +198,8 @@ def host_info():
 
 def find_dock():
     """The single block device behind a JMicron bridge, or (None, None)."""
+    if IS_WINDOWS:
+        return (None, None)
     hits = []
     for p in sorted(glob.glob("/sys/block/sd*")):
         dev = "/dev/" + os.path.basename(p)

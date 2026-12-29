@@ -11,7 +11,11 @@ Run as root. Stdlib only.
   jmnvme.py /dev/sda format   --ses 1    --expect-serial SN     (1 = user data erase, 2 = crypto erase)
   jmnvme.py /dev/sda junk                --expect-serial SN     (random data at the sample offsets)
 """
-import argparse, ctypes, fcntl, mmap, os, struct, sys, time
+import argparse, ctypes, mmap, os, struct, sys, time
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows host (JMicron SG_IO dock wipe runs on Linux Kiosk)
 
 SG_IO = 0x2285
 SG_DXFER_NONE, SG_DXFER_TO_DEV, SG_DXFER_FROM_DEV = -1, -2, -3

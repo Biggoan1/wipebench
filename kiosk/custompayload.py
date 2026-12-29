@@ -16,7 +16,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stickbuilder as sb
 import usbexport as ue
 
-IMAGE_ROOT = os.environ.get("WIPEBENCH_IMAGES", "/srv/wipebench/images")
+IS_WINDOWS = (os.name == "nt")
+_DEFAULT_IMG_ROOT = r"C:\WipeBenchImages" if IS_WINDOWS else "/srv/wipebench/images"
+IMAGE_ROOT = os.environ.get("WIPEBENCH_IMAGES", _DEFAULT_IMG_ROOT)
 PAYLOAD_DIR = os.path.join(IMAGE_ROOT, "payload")
 DEFAULT_ENC_PATH = os.path.join(PAYLOAD_DIR, "CustomPayload.tar.gz.enc")
 ARCHIVE_FOLDER = "CustomJohn"
@@ -449,25 +451,53 @@ def build_encrypted_payload(cfg, passphrase, out_path=DEFAULT_ENC_PATH, delete_p
         with open(os.path.join(root, "unattend.xml"), "w", encoding="utf-8") as f:
             f.write(_build_unattend_xml(meta))
 
-        openssl = shutil.which("openssl") or "/usr/bin/openssl"
+        openssl = shutil.which("openssl") or ("/usr/bin/openssl" if not IS_WINDOWS else None)
         env = os.environ.copy()
         env["WB_CUSTOM_PASS"] = pw
-        p1 = subprocess.Popen(
-            ["tar", "-C", tmp_dir, "-czf", "-", ARCHIVE_FOLDER],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        p2 = subprocess.Popen(
-            [openssl, "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-salt", "-pass", "env:WB_CUSTOM_PASS", "-out", tmp_enc],
-            stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-        )
-        p1.stdout.close()
-        _, err2 = p2.communicate()
-        _, err1 = p1.communicate()
-        if p1.returncode != 0 or p2.returncode != 0:
-            detail = (err2 or err1 or b"").decode("utf-8", "replace").strip()[:160]
-            raise RuntimeError(f"Encryption failed: {detail}")
+        if openssl and os.path.isfile(openssl):
+            p1 = subprocess.Popen(
+                ["tar", "-C", tmp_dir, "-czf", "-", ARCHIVE_FOLDER],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            p2 = subprocess.Popen(
+                [openssl, "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-salt", "-pass", "env:WB_CUSTOM_PASS", "-out", tmp_enc],
+                stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+            )
+            p1.stdout.close()
+            _, err2 = p2.communicate()
+            _, err1 = p1.communicate()
+            if p1.returncode != 0 or p2.returncode != 0:
+                detail = (err2 or err1 or b"").decode("utf-8", "replace").strip()[:160]
+                raise RuntimeError(f"Encryption failed: {detail}")
+        elif IS_WINDOWS:
+            # Pure built-in Windows tar.exe + .NET AES-256-CBC PBKDF2-SHA256 200k (100% OpenSSL Salted__ compatible)
+            tar_gz = os.path.join(tmp_dir, "payload.tar.gz")
+            subprocess.run(["tar.exe", "-C", tmp_dir, "-czf", tar_gz, ARCHIVE_FOLDER], check=True)
+            ps_enc = (
+                "$ErrorActionPreference='Stop';"
+                "$pw=[Text.Encoding]::UTF8.GetBytes($env:WB_CUSTOM_PASS);"
+                "$salt=New-Object byte[] 8; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($salt);"
+                "$kdf=New-Object Security.Cryptography.Rfc2898DeriveBytes($pw,$salt,200000,[Security.Cryptography.HashAlgorithmName]::SHA256);"
+                "$kiv=$kdf.GetBytes(48); $kdf.Dispose();"
+                "$aes=[Security.Cryptography.Aes]::Create(); $aes.Mode=[Security.Cryptography.CipherMode]::CBC; $aes.Padding=[Security.Cryptography.PaddingMode]::PKCS7;"
+                "$k=New-Object byte[] 32; $iv=New-Object byte[] 16; [Array]::Copy($kiv,0,$k,0,32); [Array]::Copy($kiv,32,$iv,0,16);"
+                "$aes.Key=$k; $aes.IV=$iv;"
+                "$out=[IO.File]::Create($env:WB_ENC_OUT);"
+                "try { $hdr=[Text.Encoding]::ASCII.GetBytes('Salted__'); $out.Write($hdr,0,8); $out.Write($salt,0,8);"
+                "$cs=New-Object Security.Cryptography.CryptoStream($out,$aes.CreateEncryptor(),[Security.Cryptography.CryptoStreamMode]::Write);"
+                "$in=[IO.File]::OpenRead($env:WB_ENC_IN); try { $in.CopyTo($cs) } finally { $in.Dispose() };"
+                "$cs.FlushFinalBlock(); $cs.Dispose() } finally { $out.Dispose(); $aes.Dispose() }"
+            )
+            env["WB_ENC_IN"] = tar_gz
+            env["WB_ENC_OUT"] = tmp_enc
+            r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps_enc], capture_output=True, text=True, env=env)
+            if r.returncode != 0:
+                raise RuntimeError(f"Windows .NET encryption failed: {(r.stderr or r.stdout).strip()[:160]}")
+        else:
+            raise RuntimeError("openssl binary not found")
 
-        os.chmod(tmp_enc, 0o600)
+        if not IS_WINDOWS:
+            os.chmod(tmp_enc, 0o600)
         os.replace(tmp_enc, out_path)
         sb.verify_custom_passphrase(pw, pay_dir=os.path.dirname(out_path))
 
@@ -499,27 +529,57 @@ def load_encrypted_payload_meta(passphrase, pay_dir=PAYLOAD_DIR):
     kind, path = sb._find_custom_payload(pay_dir)
     if kind != "encrypted":
         raise RuntimeError("No encrypted custom payload found.")
-    openssl = shutil.which("openssl") or "/usr/bin/openssl"
+    openssl = shutil.which("openssl") or ("/usr/bin/openssl" if not IS_WINDOWS else None)
     env = os.environ.copy()
     env["WB_CUSTOM_PASS"] = passphrase
-    p1 = subprocess.Popen(
-        [openssl, "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-pass", "env:WB_CUSTOM_PASS", "-in", path],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
-    )
-    p2 = subprocess.Popen(
-        ["tar", "-xOzf", "-", f"{ARCHIVE_FOLDER}/payload-meta.json"],
-        stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
-    p1.stdout.close()
-    out, _ = p2.communicate(timeout=30)
+    if openssl and os.path.isfile(openssl):
+        p1 = subprocess.Popen(
+            [openssl, "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-pass", "env:WB_CUSTOM_PASS", "-in", path],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+        )
+        p2 = subprocess.Popen(
+            ["tar", "-xOzf", "-", f"{ARCHIVE_FOLDER}/payload-meta.json"],
+            stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        p1.stdout.close()
+        out, _ = p2.communicate(timeout=30)
+        try:
+            p1.terminate()
+        except Exception:
+            pass
+        p1.wait(timeout=5)
+        if p2.returncode != 0 or not out:
+            raise RuntimeError("Passphrase valid, but this archive was sealed outside the UI Builder (no payload-meta.json to load).")
+        return {"ok": True, "meta": json.loads(out.decode("utf-8"))}
+
+    # Windows .NET fallback: decrypt stream into tar.exe -xOzf -
+    tmp_gz = tempfile.mktemp(prefix="wb-meta-", suffix=".tar.gz")
     try:
-        p1.terminate()
-    except Exception:
-        pass
-    p1.wait(timeout=5)
-    if p2.returncode != 0 or not out:
-        raise RuntimeError("Passphrase valid, but this archive was sealed outside the UI Builder (no payload-meta.json to load).")
-    return {"ok": True, "meta": json.loads(out.decode("utf-8"))}
+        ps_dec = (
+            "$ErrorActionPreference='Stop';"
+            "$fs=[IO.File]::OpenRead($env:WB_DEC_IN); $hdr=New-Object byte[] 16; $null=$fs.Read($hdr,0,16);"
+            "$salt=New-Object byte[] 8; [Array]::Copy($hdr,8,$salt,0,8);"
+            "$kdf=New-Object Security.Cryptography.Rfc2898DeriveBytes([Text.Encoding]::UTF8.GetBytes($env:WB_CUSTOM_PASS),$salt,200000,[Security.Cryptography.HashAlgorithmName]::SHA256);"
+            "$kiv=$kdf.GetBytes(48); $kdf.Dispose();"
+            "$aes=[Security.Cryptography.Aes]::Create(); $aes.Mode=[Security.Cryptography.CipherMode]::CBC; $aes.Padding=[Security.Cryptography.PaddingMode]::PKCS7;"
+            "$k=New-Object byte[] 32; $iv=New-Object byte[] 16; [Array]::Copy($kiv,0,$k,0,32); [Array]::Copy($kiv,32,$iv,0,16);"
+            "$aes.Key=$k; $aes.IV=$iv;"
+            "$cs=New-Object Security.Cryptography.CryptoStream($fs,$aes.CreateDecryptor(),[Security.Cryptography.CryptoStreamMode]::Read);"
+            "$out=[IO.File]::Create($env:WB_DEC_OUT); try { $cs.CopyTo($out) } finally { $out.Dispose(); $cs.Dispose(); $fs.Dispose(); $aes.Dispose() }"
+        )
+        env["WB_DEC_IN"] = path
+        env["WB_DEC_OUT"] = tmp_gz
+        subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps_dec], check=True, env=env, capture_output=True)
+        r = subprocess.run(["tar.exe", "-xOzf", tmp_gz, f"{ARCHIVE_FOLDER}/payload-meta.json"], capture_output=True)
+        if r.returncode != 0 or not r.stdout:
+            raise RuntimeError("Passphrase valid, but this archive has no payload-meta.json to load.")
+        return {"ok": True, "meta": json.loads(r.stdout.decode("utf-8"))}
+    finally:
+        if os.path.isfile(tmp_gz):
+            try:
+                os.remove(tmp_gz)
+            except OSError:
+                pass
 
 
 def export_enc_to_usb(part_dev, pay_dir=PAYLOAD_DIR):
@@ -527,9 +587,13 @@ def export_enc_to_usb(part_dev, pay_dir=PAYLOAD_DIR):
     kind, src = sb._find_custom_payload(pay_dir)
     if kind != "encrypted":
         raise RuntimeError("No encrypted custom payload found on this Kiosk to export.")
-    targets = {t["path"]: t for t in ue.list_export_targets()}
+    targets = {t["path"]: t for t in ue.list_usb_targets()}
     if part_dev not in targets:
         raise RuntimeError(f"USB partition {part_dev} not found or not eligible.")
+    if IS_WINDOWS:
+        dst = os.path.join(targets[part_dev]["mountpoint"], "CustomPayload.tar.gz.enc")
+        shutil.copy2(src, dst)
+        return {"ok": True, "dest": dst, "size_mb": round(os.path.getsize(src) / (1024 * 1024), 2)}
     mnt = tempfile.mkdtemp(prefix="wb-enc-exp-")
     try:
         fstype = (targets[part_dev].get("fstype") or "").lower()
@@ -548,10 +612,23 @@ def export_enc_to_usb(part_dev, pay_dir=PAYLOAD_DIR):
 
 def import_enc_from_usb(part_dev, pay_dir=PAYLOAD_DIR):
     """Import CustomPayload.tar.gz.enc (or CustomJohn.tar.gz.enc) from a removable USB drive."""
-    targets = {t["path"]: t for t in ue.list_export_targets()}
+    targets = {t["path"]: t for t in ue.list_usb_targets()}
     if part_dev not in targets:
         raise RuntimeError(f"USB partition {part_dev} not found or not eligible.")
     os.makedirs(pay_dir, exist_ok=True)
+    if IS_WINDOWS:
+        mnt = targets[part_dev]["mountpoint"]
+        found = ""
+        for name in ("CustomPayload.tar.gz.enc", "CustomJohn.tar.gz.enc"):
+            cand = os.path.join(mnt, name)
+            if os.path.isfile(cand):
+                found = cand
+                break
+        if not found:
+            raise RuntimeError("No CustomPayload.tar.gz.enc found in root of that USB drive.")
+        dst = os.path.join(pay_dir, "CustomPayload.tar.gz.enc")
+        shutil.copy2(found, dst)
+        return {"ok": True, "src": os.path.basename(found), "size_mb": round(os.path.getsize(dst) / (1024 * 1024), 2)}
     mnt = tempfile.mkdtemp(prefix="wb-enc-imp-")
     try:
         fstype = (targets[part_dev].get("fstype") or "").lower()

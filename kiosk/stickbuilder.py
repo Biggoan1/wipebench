@@ -11,15 +11,24 @@ Safety gates:
   - Refuses non-USB disks (TRAN != usb)
   - Refuses the JMicron Bi-MS02 wipe dock (VID 152d) so you never format a dock drive
 """
-import json, os, re, shutil, socket, subprocess, sys, tempfile, time
+import hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import brand as br
 import jmnvme as j
 import version as wbver
 
-IMAGE_ROOT = os.environ.get("WIPEBENCH_IMAGES", "/srv/wipebench/images")
-REPO_ROOT = os.environ.get("WIPEBENCH_REPO", "/srv/wipebench/repo")
+IS_WINDOWS = (os.name == "nt")
+_DEFAULT_IMG_ROOT = r"C:\WipeBenchImages" if IS_WINDOWS else "/srv/wipebench/images"
+_DEFAULT_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) if IS_WINDOWS else "/srv/wipebench/repo"
+IMAGE_ROOT = os.environ.get("WIPEBENCH_IMAGES", _DEFAULT_IMG_ROOT)
+REPO_ROOT = os.environ.get("WIPEBENCH_REPO", _DEFAULT_REPO_ROOT)
+WORK_DIR = os.environ.get("WIPEBENCH_WORK", os.path.join(IMAGE_ROOT, "work") if IS_WINDOWS else "/srv/wipebench/work")
+GITHUB_RELEASES_API = os.environ.get(
+    "WIPEBENCH_RELEASE_API",
+    "https://api.github.com/repos/Biggoan1/wipebench/releases/latest",
+)
+_UA = "WipeBench-Kiosk/3.0"
 
 
 def _run(cmd, log_cb=None, check=True):
@@ -110,22 +119,199 @@ def _read_lock_from_part(part_dev):
     return {}
 
 
+def _win_disk_num(dev):
+    """Extract integer disk number from '\\\\.\\PhysicalDrive2' or '2'."""
+    m = re.search(r"(\d+)$", str(dev or "").strip())
+    if not m:
+        raise ValueError(f"Invalid Windows disk identifier: {dev!r}")
+    return int(m.group(1))
+
+
+def _win_list_disks():
+    """List Windows physical disks with safety classification, WipeBench lock status, and SMART wear."""
+    ps = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$out=@();"
+        "foreach($d in (Get-Disk | Sort-Object Number)){"
+        "  $parts=@(Get-Partition -DiskNumber $d.Number | Sort-Object PartitionNumber);"
+        "  $labels=@(); $p1l=''; $p3l='';"
+        "  foreach($p in $parts){"
+        "    if($p.DriveLetter){"
+        "      $v=Get-Volume -DriveLetter $p.DriveLetter;"
+        "      if($v -and $v.FileSystemLabel){ $labels+=$v.FileSystemLabel }"
+        "      if($p.PartitionNumber -eq 1){ $p1l=$p.DriveLetter }"
+        "      if($p.PartitionNumber -ge 3 -and -not $p3l){ $p3l=$p.DriveLetter }"
+        "    }"
+        "  }"
+        "  $lock=$null;"
+        "  foreach($dl in @($p1l,$p3l)){"
+        "    if($dl -and (Test-Path ($dl+':\\WIPEBENCH_USB.lock'))){"
+        "      try{ $lock=(Get-Content ($dl+':\\WIPEBENCH_USB.lock') -Raw | ConvertFrom-Json) }catch{}"
+        "      if($lock){ break }"
+        "    }"
+        "  }"
+        "  $wear=$null; $poh=$null; $temp=$null;"
+        "  if($d.BusType -eq 'USB' -and -not $d.IsBoot -and -not $d.IsSystem){"
+        "    $pd=Get-PhysicalDisk | Where-Object { $_.DeviceId -eq [string]$d.Number } | Select-Object -First 1;"
+        "    if($pd){ $rc=$pd | Get-StorageReliabilityCounter; if($rc){ $wear=$rc.Wear; $poh=$rc.PowerOnHours; $temp=$rc.Temperature } }"
+        "  }"
+        "  $out+=[pscustomobject]@{"
+        "    num=[int]$d.Number; path=('\\\\.\\PhysicalDrive'+$d.Number); name=('Disk'+$d.Number);"
+        "    size_bytes=[int64]$d.Size; bus=[string]$d.BusType; model=[string]$d.FriendlyName;"
+        "    serial=[string]$d.SerialNumber; is_boot=[bool]($d.IsBoot -or $d.IsSystem);"
+        "    labels=@($labels); p1_letter=[string]$p1l; p3_letter=[string]$p3l;"
+        "    lock_ver=$(if($lock.kiosk_version){[string]$lock.kiosk_version}else{''});"
+        "    lock_build=$(if($lock.kiosk_build){[string]$lock.kiosk_build}else{''});"
+        "    lock_sha=$(if($lock.linux_sha256){[string]$lock.linux_sha256}else{''});"
+        "    lock_var=$(if($lock.variant){[string]$lock.variant}else{''});"
+        "    wear=$wear; poh=$poh; temp=$temp;"
+        "  }"
+        "};"
+        "ConvertTo-Json -InputObject @($out) -Depth 4 -Compress"
+    )
+    raw = subprocess.check_output(
+        ["powershell.exe", "-NoProfile", "-Command", ps],
+        text=True, stderr=subprocess.DEVNULL, timeout=20,
+    ).strip()
+    arr = json.loads(raw) if raw else []
+    if isinstance(arr, dict):
+        arr = [arr]
+
+    mf_path = os.path.join(IMAGE_ROOT, "wipebench-image.json")
+    kiosk_sha = ""
+    if os.path.isfile(mf_path):
+        try:
+            kiosk_sha = (json.loads(open(mf_path, "r", encoding="utf-8-sig").read()).get("linux_sha256") or "").strip().upper()
+        except Exception:
+            pass
+
+    disks = []
+    for item in arr:
+        size = int(item.get("size_bytes") or 0)
+        if size <= 0:
+            continue
+        bus = (item.get("bus") or "").lower()
+        is_boot = bool(item.get("is_boot"))
+        is_usb = (bus == "usb")
+        labels = [str(x) for x in (item.get("labels") or []) if x]
+        is_wb = ("WIPEBENCHNTFS" in labels) or ("WB_EFI" in labels) or ("WINPE" in labels) or bool(item.get("lock_ver") or item.get("lock_sha"))
+        eligible = is_usb and (not is_boot) and size >= 20 * (1024 ** 3)
+        reason = ""
+        if is_boot:
+            reason = "PROTECTED (boot/system disk)"
+        elif not is_usb:
+            reason = f"PROTECTED (not USB: {bus or 'internal'})"
+        elif size < 20 * (1024 ** 3):
+            reason = "Too small (< 20 GB)"
+        sver = (item.get("lock_ver") or "").strip()
+        sbuild = (item.get("lock_build") or "").strip()
+        ssha = (item.get("lock_sha") or "").strip().upper()
+        up_to_date = bool(is_wb) and (
+            (bool(sver) and sver == wbver.VERSION and sbuild == wbver.BUILD)
+            or (bool(kiosk_sha) and bool(ssha) and ssha == kiosk_sha)
+        )
+        disks.append({
+            "name": f"Disk {item['num']}",
+            "disk_number": int(item["num"]),
+            "path": item["path"],
+            "size_bytes": size,
+            "size_gb": round(size / 1e9, 1),
+            "tran": bus or "internal",
+            "vendor": "",
+            "model": (item.get("model") or "").strip(),
+            "serial": (item.get("serial") or "").strip(),
+            "nvme_model": "",
+            "nvme_serial": "",
+            "percent_used": int(item["wear"]) if item.get("wear") is not None else None,
+            "power_on_hours": int(item["poh"]) if item.get("poh") is not None else None,
+            "temperature_c": int(item["temp"]) if item.get("temp") is not None else None,
+            "available_spare": None,
+            "usb_id": "",
+            "is_boot": is_boot,
+            "is_dock": False,
+            "is_usb": is_usb,
+            "is_wipebench": is_wb,
+            "stick_version": sver,
+            "stick_build": sbuild,
+            "stick_sha256": ssha,
+            "stick_variant": (item.get("lock_var") or "").strip(),
+            "p1_letter": item.get("p1_letter") or "",
+            "p3_letter": item.get("p3_letter") or "",
+            "kiosk_version": wbver.VERSION,
+            "kiosk_build": wbver.BUILD,
+            "linux_up_to_date": up_to_date,
+            "eligible": eligible,
+            "reason": reason,
+            "labels": labels,
+        })
+    return disks
+
+
+def _find_build_ps1():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (
+        os.path.join(REPO_ROOT, "tools", "Build-WipeBenchUSB.ps1"),
+        os.path.join(os.path.dirname(here), "tools", "Build-WipeBenchUSB.ps1"),
+        os.path.join(here, "tools", "Build-WipeBenchUSB.ps1"),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    raise RuntimeError("Build-WipeBenchUSB.ps1 not found under repo tools/")
+
+
+def _run_win_build_ps1(args, env_extra=None, log_cb=None, progress_cb=None):
+    ps1 = _find_build_ps1()
+    cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1] + args
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    lines = []
+    pct = 10
+    for line in p.stdout:
+        s = line.rstrip("\r\n")
+        if not s:
+            continue
+        lines.append(s)
+        if log_cb:
+            log_cb(s)
+        m = re.match(r"^\[(\d+[a-z]?)\]\s+(.+)", s)
+        if m and progress_cb:
+            step_lbl = m.group(2)
+            step_map = {"1": 12, "2": 28, "3": 52, "4": 68, "4b": 88, "5": 96}
+            pct = step_map.get(m.group(1).lower(), min(95, pct + 10))
+            progress_cb(pct, step_lbl)
+    rc = p.wait()
+    if rc != 0:
+        raise RuntimeError(f"Build-WipeBenchUSB.ps1 failed (exit {rc}): " + " | ".join(lines[-5:]))
+    return "\n".join(lines)
+
+
 def inspect_stick(dev, variant="standard"):
     """Compare an existing WipeBench USB stick's Linux version + SHA-256 against this Kiosk's latest image."""
     mf_name = "wipebench-image.outside.json" if variant == "outside" else "wipebench-image.json"
     mf_path = os.path.join(IMAGE_ROOT, mf_name)
     mf = json.loads(open(mf_path, "r", encoding="utf-8-sig").read()) if os.path.isfile(mf_path) else {}
 
-    out = subprocess.check_output(["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,FSTYPE,LABEL,TYPE", dev], text=True)
-    devs = json.loads(out).get("blockdevices") or []
-    parts = (devs[0].get("children") if devs else None) or [b for b in devs if b.get("type") == "part"]
-    p1 = parts[0]["path"] if len(parts) >= 1 else ""
-    p2 = parts[1]["path"] if len(parts) >= 2 else ""
-
-    stick_ver, stick_build = _read_ext4_version(p2)
-    lock = _read_lock_from_part(p1)
-    stick_variant = (lock.get("variant") or "").strip()
-    stick_sha = (lock.get("linux_sha256") or "").strip().upper()
+    if IS_WINDOWS:
+        disks = {d["path"]: d for d in _win_list_disks()}
+        d = disks.get(dev)
+        if not d:
+            raise RuntimeError(f"Disk {dev} not found")
+        stick_ver = d.get("stick_version", "")
+        stick_build = d.get("stick_build", "")
+        stick_variant = d.get("stick_variant", "")
+        stick_sha = d.get("stick_sha256", "")
+    else:
+        out = subprocess.check_output(["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,FSTYPE,LABEL,TYPE", dev], text=True)
+        devs = json.loads(out).get("blockdevices") or []
+        parts = (devs[0].get("children") if devs else None) or [b for b in devs if b.get("type") == "part"]
+        p1 = parts[0]["path"] if len(parts) >= 1 else ""
+        p2 = parts[1]["path"] if len(parts) >= 2 else ""
+        stick_ver, stick_build = _read_ext4_version(p2)
+        lock = _read_lock_from_part(p1)
+        stick_variant = (lock.get("variant") or "").strip()
+        stick_sha = (lock.get("linux_sha256") or "").strip().upper()
     kiosk_sha = (mf.get("linux_sha256") or "").strip().upper()
     kiosk_ver = wbver.VERSION
     kiosk_build = wbver.BUILD
@@ -278,6 +464,8 @@ def _probe_usb_smart(path, vid, cache_key, disk_mounted=False, job_running=False
 
 def list_disks(job_running=False, force_smart=False):
     """List block disks with safety classification and idle-only SMART health for Build Stick."""
+    if IS_WINDOWS:
+        return _win_list_disks()
     protected = _boot_disks()
     out = subprocess.check_output(
         ["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,TRAN,MODEL,SERIAL,RM,MOUNTPOINT,TYPE,FSTYPE,LABEL,VENDOR"],
@@ -381,7 +569,34 @@ def verify_custom_passphrase(passphrase, pay_dir=None):
         return {"ok": True, "encrypted": False, "path": path}
     if not (passphrase or ""):
         raise RuntimeError("Passphrase is required for encrypted custom payload.")
-    openssl = shutil.which("openssl") or "/usr/bin/openssl"
+    openssl = shutil.which("openssl") or ("/usr/bin/openssl" if not IS_WINDOWS else None)
+    if IS_WINDOWS and (not openssl or not os.path.isfile(openssl)):
+        ps_chk = (
+            "$ErrorActionPreference='Stop';"
+            "$fs=[IO.File]::OpenRead($env:WB_CHK_PATH);"
+            "try {"
+            "  $hdr=New-Object byte[] 16; if($fs.Read($hdr,0,16) -ne 16){ throw 'Truncated' };"
+            "  if([Text.Encoding]::ASCII.GetString($hdr,0,8) -ne 'Salted__'){ throw 'Bad header' };"
+            "  $salt=New-Object byte[] 8; [Array]::Copy($hdr,8,$salt,0,8);"
+            "  $kdf=New-Object Security.Cryptography.Rfc2898DeriveBytes([Text.Encoding]::UTF8.GetBytes($env:WB_CUSTOM_PASS),$salt,200000,[Security.Cryptography.HashAlgorithmName]::SHA256);"
+            "  $kiv=$kdf.GetBytes(48); $kdf.Dispose();"
+            "  $aes=[Security.Cryptography.Aes]::Create(); $aes.Mode=[Security.Cryptography.CipherMode]::CBC; $aes.Padding=[Security.Cryptography.PaddingMode]::PKCS7;"
+            "  $k=New-Object byte[] 32; $iv=New-Object byte[] 16; [Array]::Copy($kiv,0,$k,0,32); [Array]::Copy($kiv,32,$iv,0,16);"
+            "  $aes.Key=$k; $aes.IV=$iv;"
+            "  $cs=New-Object Security.Cryptography.CryptoStream($fs,$aes.CreateDecryptor(),[Security.Cryptography.CryptoStreamMode]::Read);"
+            "  $gz=New-Object IO.Compression.GZipStream($cs,[IO.Compression.CompressionMode]::Decompress);"
+            "  $tb=New-Object byte[] 512; $g=0; while($g -lt 512){ $n=$gz.Read($tb,$g,512-$g); if($n -le 0){ break }; $g+=$n };"
+            "  if($g -lt 512 -or [Text.Encoding]::ASCII.GetString($tb,257,5) -ne 'ustar'){ throw 'Bad passphrase' };"
+            "  Write-Output 'OK'"
+            "} finally { $fs.Dispose() }"
+        )
+        env = os.environ.copy()
+        env["WB_CUSTOM_PASS"] = passphrase
+        env["WB_CHK_PATH"] = path
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps_chk], capture_output=True, text=True, env=env)
+        if r.returncode != 0 or "OK" not in (r.stdout or ""):
+            raise RuntimeError("Incorrect custom payload passphrase.")
+        return {"ok": True, "encrypted": True, "first_entry": "CustomJohn/"}
     env = os.environ.copy()
     env["WB_CUSTOM_PASS"] = passphrase
     p1 = subprocess.Popen(
@@ -728,6 +943,33 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
         if progress_cb:
             progress_cb(pct, step)
 
+    if IS_WINDOWS:
+        dnum = _win_disk_num(dev)
+        args = ["-DiskNumber", str(dnum), "-ImageRoot", IMAGE_ROOT, "-Force"]
+        if variant and variant != "standard":
+            args += ["-Variant", variant]
+        if drivers_mode == "skip":
+            args.append("-SkipDrivers")
+        elif drivers_mode == "generic":
+            args.append("-GenericDriversOnly")
+        if skip_payload:
+            args.append("-SkipPayload")
+        env_extra = {}
+        if include_custom and not skip_payload:
+            verify_custom_passphrase(custom_passphrase)
+            args.append("-IncludeCustom")
+            if custom_passphrase:
+                env_extra["WB_CUSTOM_PASS"] = custom_passphrase
+        if apply_brand:
+            b = br.load_brand()
+            if b.get("is_branded"):
+                args += ["-ApplyBrand", "-BrandDir", br.BRAND_DIR]
+        prog(5, f"Launching Build-WipeBenchUSB.ps1 on Disk {dnum}…")
+        _run_win_build_ps1(args, env_extra=env_extra, log_cb=log, progress_cb=prog)
+        elapsed = round(time.time() - t0, 1)
+        prog(100, f"Build complete in {elapsed}s")
+        return {"dev": dev, "variant": variant, "drivers_mode": drivers_mode, "elapsed_s": elapsed}
+
     disks = {d["path"]: d for d in list_disks()}
     if dev not in disks:
         raise RuntimeError(f"Disk {dev} not found")
@@ -810,7 +1052,7 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
                 tools_dst = os.path.join(mnt3, "Tools")
                 os.makedirs(tools_dst, exist_ok=True)
                 for fn in os.listdir(tools_src):
-                    if fn.endswith((".ps1", ".cmd", ".sh")) and ".bak" not in fn:
+                    if fn.endswith((".ps1", ".sh")) and ".bak" not in fn:
                         shutil.copy2(os.path.join(tools_src, fn), os.path.join(tools_dst, fn))
                 for doc in ("WipeBench-Operator-Guide.md", "README.md"):
                     dp = os.path.join(REPO_ROOT, doc)
@@ -882,6 +1124,17 @@ def sync_drivers_to_stick(dev, drivers_mode="full", log_cb=None, progress_cb=Non
         if progress_cb:
             progress_cb(pct, step)
 
+    if IS_WINDOWS:
+        dnum = _win_disk_num(dev)
+        args = ["-DiskNumber", str(dnum), "-ImageRoot", IMAGE_ROOT, "-SyncDriversOnly", "-Force"]
+        if drivers_mode == "generic":
+            args.append("-GenericDriversOnly")
+        prog(10, f"Syncing drivers ({drivers_mode}) to Disk {dnum}…")
+        _run_win_build_ps1(args, log_cb=log, progress_cb=prog)
+        elapsed = round(time.time() - t0, 1)
+        prog(100, f"Drivers synced in {elapsed}s")
+        return {"dev": dev, "drivers_mode": drivers_mode, "elapsed_s": elapsed}
+
     disks = {d["path"]: d for d in list_disks()}
     if dev not in disks:
         raise RuntimeError(f"Disk {dev} not found")
@@ -951,6 +1204,35 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
         if progress_cb:
             progress_cb(pct, step)
 
+    if IS_WINDOWS:
+        dnum = _win_disk_num(dev)
+        args = ["-DiskNumber", str(dnum), "-ImageRoot", IMAGE_ROOT, "-UpgradeInPlace", "-Force"]
+        if variant and variant != "standard":
+            args += ["-Variant", variant]
+        if drivers_mode == "skip":
+            args.append("-SkipDrivers")
+        elif drivers_mode == "generic":
+            args.append("-GenericDriversOnly")
+        if include_wim:
+            args.append("-IncludeWimOnUpgrade")
+        if force_p2:
+            args.append("-ForceLinuxFlash")
+        env_extra = {}
+        if include_custom:
+            verify_custom_passphrase(custom_passphrase)
+            args.append("-IncludeCustom")
+            if custom_passphrase:
+                env_extra["WB_CUSTOM_PASS"] = custom_passphrase
+        if apply_brand:
+            b = br.load_brand()
+            if b.get("is_branded"):
+                args += ["-ApplyBrand", "-BrandDir", br.BRAND_DIR]
+        prog(5, f"Upgrading WipeBench stick on Disk {dnum}…")
+        _run_win_build_ps1(args, env_extra=env_extra, log_cb=log, progress_cb=prog)
+        elapsed = round(time.time() - t0, 1)
+        prog(100, f"Upgrade complete in {elapsed}s")
+        return {"dev": dev, "variant": variant, "drivers_mode": drivers_mode, "elapsed_s": elapsed}
+
     disks = {d["path"]: d for d in list_disks()}
     if dev not in disks:
         raise RuntimeError(f"Disk {dev} not found")
@@ -967,10 +1249,6 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
     linux_bytes = int(mf.get("linux_part_bytes", 8589934592))
     if not os.path.isfile(linux_img):
         raise RuntimeError(f"Linux image missing: {linux_img}")
-
-    pay_dir_pre = os.path.join(IMAGE_ROOT, mf.get("payload_dir", "payload"))
-    if include_custom and not skip_payload:
-        verify_custom_passphrase(custom_passphrase, pay_dir=pay_dir_pre)
 
     out = subprocess.check_output(["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,FSTYPE,LABEL,TYPE", dev], text=True)
     devs = json.loads(out).get("blockdevices") or []
@@ -1062,7 +1340,7 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
             tools_dst = os.path.join(mnt3, "Tools")
             os.makedirs(tools_dst, exist_ok=True)
             for fn in os.listdir(tools_src):
-                if fn.endswith((".ps1", ".cmd", ".sh")) and ".bak" not in fn:
+                if fn.endswith((".ps1", ".sh")) and ".bak" not in fn:
                     shutil.copy2(os.path.join(tools_src, fn), os.path.join(tools_dst, fn))
             log("P3 Tools/ updated.")
 
@@ -1119,6 +1397,274 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
     prog(100, f"Upgrade complete in {elapsed}s")
     log(f"=== SUCCESS: Upgraded WipeBench stick {dev} ({variant}) in {elapsed}s ===")
     return {"dev": dev, "variant": variant, "drivers_mode": drivers_mode, "elapsed_s": elapsed}
+
+
+def wsl_available():
+    """Return True if WSL2 is installed with at least one usable Linux distro (Windows only)."""
+    if not IS_WINDOWS:
+        return False
+    wsl = shutil.which("wsl.exe") or shutil.which("wsl")
+    if not wsl:
+        return False
+    try:
+        r = subprocess.run([wsl, "-l", "-q"], capture_output=True, timeout=6)
+        txt = (r.stdout or b"").decode("utf-16-le", errors="ignore").replace("\x00", "").strip()
+        if not txt:
+            txt = (r.stdout or b"").decode("utf-8", errors="ignore").strip()
+        distros = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().lower().startswith("docker-desktop")]
+        return r.returncode == 0 and len(distros) > 0
+    except Exception:
+        return False
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def _github_latest_release():
+    req = urllib.request.Request(
+        GITHUB_RELEASES_API,
+        headers={"User-Agent": _UA, "Accept": "application/vnd.github+json"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        rel = json.loads(resp.read().decode("utf-8"))
+    assets = {a["name"]: a for a in (rel.get("assets") or [])}
+    return {
+        "tag": rel.get("tag_name", ""),
+        "name": rel.get("name", ""),
+        "published_at": (rel.get("published_at") or "")[:10],
+        "html_url": rel.get("html_url", ""),
+        "assets": {
+            k: {
+                "name": k,
+                "url": v.get("browser_download_url", ""),
+                "size_mb": round(int(v.get("size") or 0) / (1024 * 1024), 1),
+                "size_bytes": int(v.get("size") or 0),
+            }
+            for k, v in assets.items()
+        },
+    }
+
+
+def linux_image_status(check_remote=False):
+    """Inspect local Linux OS image + pure-GRUB EFI tree, WSL availability, and optional latest GitHub Release."""
+    mf_path = os.path.join(IMAGE_ROOT, "wipebench-image.json")
+    img_path = os.path.join(IMAGE_ROOT, "linux-part.img")
+    efi_ok = os.path.isdir(os.path.join(IMAGE_ROOT, "efi", "EFI", "Boot"))
+    mf = {}
+    if os.path.isfile(mf_path):
+        try:
+            mf = json.loads(open(mf_path, "r", encoding="utf-8-sig").read())
+        except Exception:
+            pass
+    out = {
+        "image_root": IMAGE_ROOT,
+        "has_linux_img": os.path.isfile(img_path),
+        "linux_img_gb": round(os.path.getsize(img_path) / (1024 ** 3), 2) if os.path.isfile(img_path) else 0,
+        "has_efi": efi_ok,
+        "version": mf.get("version", ""),
+        "linux_sha256": (mf.get("linux_sha256") or "")[:16],
+        "amended_utc": mf.get("amended_utc") or mf.get("captured_utc") or "",
+        "is_windows": IS_WINDOWS,
+        "wsl_available": wsl_available() if IS_WINDOWS else False,
+        "remote": None,
+    }
+    if check_remote:
+        try:
+            out["remote"] = _github_latest_release()
+        except Exception as e:
+            out["remote_error"] = str(e)
+    return out
+
+
+def download_linux_release(log_cb=None, progress_cb=None):
+    """Download & verify clean generic linux-part.img + efi/ from the latest WipeBench GitHub Release."""
+    def log(m):
+        if log_cb:
+            log_cb(m)
+    def prog(pct, step):
+        if progress_cb:
+            progress_cb(pct, step)
+
+    prog(4, "Querying latest WipeBench GitHub Release…")
+    rel = _github_latest_release()
+    assets = rel["assets"]
+    log(f"Latest release: {rel['tag']} ({rel['name']}, published {rel['published_at']})")
+
+    img_asset = None
+    for cand in ("linux-part.img.tar.zst", "linux-part.img.zst", "linux-part.img.gz", "linux-part.img"):
+        if cand in assets:
+            img_asset = assets[cand]
+            break
+    if not img_asset:
+        raise RuntimeError(f"Release {rel['tag']} has no linux-part.img* asset yet.")
+
+    os.makedirs(WORK_DIR, exist_ok=True)
+    os.makedirs(IMAGE_ROOT, exist_ok=True)
+    stage = tempfile.mkdtemp(prefix="wb-ghrel-", dir=WORK_DIR)
+    try:
+        def _dl(asset, pct_lo, pct_hi, label):
+            dest = os.path.join(stage, asset["name"])
+            req = urllib.request.Request(asset["url"], headers={"User-Agent": _UA})
+            total = asset["size_bytes"]
+            got = 0
+            last_p = pct_lo
+            log(f"Downloading {asset['name']} ({asset['size_mb']} MB)...")
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                total = int(resp.headers.get("Content-Length") or total or 0)
+                with open(dest, "wb") as f:
+                    while True:
+                        chunk = resp.read(2 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        got += len(chunk)
+                        if total > 0:
+                            p = pct_lo + int((pct_hi - pct_lo) * got / total)
+                            if p >= last_p + 2:
+                                last_p = p
+                                prog(p, f"{label}: {round(got/1e6,1)} / {round(total/1e6,1)} MB")
+            return dest
+
+        sums = {}
+        if "SHA256SUMS.txt" in assets:
+            prog(6, "Downloading SHA256SUMS.txt…")
+            sp = _dl(assets["SHA256SUMS.txt"], 6, 8, "SHA256SUMS.txt")
+            for ln in open(sp, "r", encoding="utf-8", errors="ignore"):
+                parts = ln.strip().split()
+                if len(parts) >= 2:
+                    sums[parts[1].lstrip("*")] = parts[0].upper()
+
+        img_dl = _dl(img_asset, 10, 68, f"Downloading {img_asset['name']}")
+        efi_dl = _dl(assets["efi.tar.gz"], 68, 74, "Downloading efi.tar.gz") if "efi.tar.gz" in assets else None
+        mf_dl = _dl(assets["wipebench-image.json"], 74, 76, "Downloading manifest") if "wipebench-image.json" in assets else None
+
+        prog(77, "Verifying SHA-256 checksums…")
+        for fp in filter(None, [img_dl, efi_dl, mf_dl]):
+            fn = os.path.basename(fp)
+            expected = sums.get(fn)
+            if expected:
+                got = _sha256_file(fp)
+                if got != expected:
+                    raise RuntimeError(f"SHA-256 mismatch for {fn}! Expected {expected[:16]}, got {got[:16]}")
+                log(f"SHA-256 verified OK: {fn} ({got[:16]}...)")
+
+        prog(82, f"Extracting {img_asset['name']} -> linux-part.img…")
+        out_img = os.path.join(IMAGE_ROOT, "linux-part.img")
+        tmp_img = os.path.join(stage, "linux-part.img")
+        iname = img_asset["name"].lower()
+        tar_bin = "tar.exe" if IS_WINDOWS else "tar"
+        if iname.endswith(".tar.zst"):
+            cmd = [tar_bin, "-xf", img_dl, "-C", stage] if IS_WINDOWS else [tar_bin, "--zstd", "-xf", img_dl, "-C", stage]
+            _run(cmd, log_cb=log)
+        elif iname.endswith(".zst"):
+            if shutil.which("zstd"):
+                _run(["zstd", "-d", "-f", img_dl, "-o", tmp_img], log_cb=log)
+            else:
+                raise RuntimeError("zstd binary required to decompress raw .zst image")
+        elif iname.endswith(".gz"):
+            import gzip
+            with gzip.open(img_dl, "rb") as src_f, open(tmp_img, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f, 4 * 1024 * 1024)
+        else:
+            shutil.move(img_dl, tmp_img)
+
+        if not os.path.isfile(tmp_img):
+            raise RuntimeError("Decompression did not produce linux-part.img")
+        if "linux-part.img" in sums:
+            got_raw = _sha256_file(tmp_img)
+            if got_raw != sums["linux-part.img"]:
+                raise RuntimeError(f"Extracted linux-part.img SHA-256 mismatch! Got {got_raw[:16]}")
+            log(f"Extracted linux-part.img SHA-256 OK ({got_raw[:16]}...)")
+        shutil.move(tmp_img, out_img)
+
+        if efi_dl:
+            prog(92, "Extracting pure-GRUB efi/ boot tree…")
+            efi_stage = os.path.join(stage, "efi_extract")
+            os.makedirs(efi_stage, exist_ok=True)
+            _run([tar_bin, "-xzf", efi_dl, "-C", efi_stage], log_cb=log)
+            src_efi = os.path.join(efi_stage, "efi") if os.path.isdir(os.path.join(efi_stage, "efi", "EFI")) else efi_stage
+            dst_efi = os.path.join(IMAGE_ROOT, "efi")
+            if os.path.isdir(dst_efi):
+                shutil.rmtree(dst_efi)
+            shutil.move(src_efi, dst_efi)
+            log(f"Installed pure-GRUB boot tree -> {dst_efi}")
+
+        if mf_dl:
+            shutil.copy2(mf_dl, os.path.join(IMAGE_ROOT, "wipebench-image.json"))
+        else:
+            mf = {
+                "version": rel["tag"].lstrip("v"),
+                "captured_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "linux_image": "linux-part.img",
+                "linux_part_bytes": os.path.getsize(out_img),
+                "linux_sha256": _sha256_file(out_img),
+                "efi_dir": "efi",
+                "payload_dir": "payload",
+            }
+            with open(os.path.join(IMAGE_ROOT, "wipebench-image.json"), "w", encoding="utf-8") as f:
+                json.dump(mf, f, indent=2)
+
+        prog(100, f"Installed WipeBench Linux image {rel['tag']}")
+        log(f"=== SUCCESS: Downloaded & verified WipeBench Linux image ({rel['tag']}) ===")
+        return linux_image_status(check_remote=False)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def build_linux_wsl(log_cb=None, progress_cb=None):
+    """Build a fresh clean generic linux-part.img locally via tools/build-linux-image.sh (WSL2 on Windows or native Linux)."""
+    def log(m):
+        if log_cb:
+            log_cb(m)
+    def prog(pct, step):
+        if progress_cb:
+            progress_cb(pct, step)
+
+    script = os.path.join(REPO_ROOT, "tools", "build-linux-image.sh")
+    if not os.path.isfile(script):
+        raise RuntimeError(f"tools/build-linux-image.sh not found at {script}")
+
+    os.makedirs(IMAGE_ROOT, exist_ok=True)
+    if IS_WINDOWS:
+        if not wsl_available():
+            raise RuntimeError("WSL2 with a Linux distro is not installed. Run Start-WipeBenchKiosk.ps1 to install WSL2, or use Download Latest from GitHub Release instead.")
+        def _to_wsl(p):
+            ap = os.path.abspath(p).replace("\\", "/")
+            m = re.match(r"^([A-Za-z]):/(.*)$", ap)
+            return f"/mnt/{m.group(1).lower()}/{m.group(2)}" if m else ap
+        wsl_script = _to_wsl(script)
+        wsl_out = _to_wsl(IMAGE_ROOT)
+        prog(5, "Starting local Debian 13 Linux image build inside WSL2…")
+        log(f"Running inside WSL2: bash {wsl_script} --out {wsl_out}")
+        cmd = ["wsl.exe", "-u", "root", "--", "bash", wsl_script, "--out", wsl_out]
+    else:
+        prog(5, "Starting local Debian 13 Linux image build…")
+        cmd = ["bash", script, "--out", IMAGE_ROOT]
+
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    tail = []
+    pct = 10
+    for line in p.stdout:
+        s = line.rstrip("\r\n")
+        if not s:
+            continue
+        tail.append(s)
+        if len(tail) > 15:
+            tail.pop(0)
+        log(s)
+        if s.startswith("===") or s.startswith("["):
+            pct = min(94, pct + 8)
+            prog(pct, s.strip("= ").strip()[:80])
+    rc = p.wait()
+    if rc != 0:
+        raise RuntimeError(f"Linux image build failed (exit {rc}): " + " | ".join(tail[-4:]))
+    prog(100, "Local Linux OS image build complete!")
+    return linux_image_status(check_remote=False)
 
 
 if __name__ == "__main__":

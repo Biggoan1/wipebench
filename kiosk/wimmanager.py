@@ -9,9 +9,14 @@ in exact DellCleaner.ps1 index order (Index 5 = Pro, Index 9 = Pro for Workstati
 """
 import hashlib, os, re, shutil, subprocess, tempfile, time, urllib.request, xml.etree.ElementTree as ET
 
-IMAGE_ROOT = os.environ.get("WIPEBENCH_IMAGES", "/srv/wipebench/images")
+IS_WINDOWS = (os.name == "nt")
+_DEFAULT_IMG_ROOT = r"C:\WipeBenchImages" if IS_WINDOWS else "/srv/wipebench/images"
+IMAGE_ROOT = os.environ.get("WIPEBENCH_IMAGES", _DEFAULT_IMG_ROOT)
 WIM_PATH = os.path.join(IMAGE_ROOT, "payload", "sources", "install.wim")
-WORK_DIR = os.environ.get("WIPEBENCH_WORK", "/srv/wipebench/work")
+WORK_DIR = os.environ.get(
+    "WIPEBENCH_WORK",
+    os.path.join(IMAGE_ROOT, "work") if IS_WINDOWS else "/srv/wipebench/work",
+)
 ARCHIVE_DIR = os.path.join(WORK_DIR, "archive")
 
 MS_PRODUCTS_URL = "https://go.microsoft.com/fwlink/?LinkId=2156292"
@@ -33,6 +38,46 @@ BUSINESS_ORDER = [
 
 
 def _parse_wiminfo(path):
+    if IS_WINDOWS and not shutil.which("wiminfo"):
+        out = subprocess.check_output(
+            ["dism.exe", "/English", "/Get-WimInfo", f"/WimFile:{path}"],
+            text=True, stderr=subprocess.STDOUT,
+        )
+        editions = []
+        cur = None
+        for line in out.splitlines():
+            s = line.strip()
+            m = re.match(r"^Index\s*:\s*(\d+)", s)
+            if m:
+                if cur:
+                    editions.append(cur)
+                cur = {"index": int(m.group(1)), "name": "", "build": "", "sp_build": ""}
+            elif cur is not None and s.startswith("Name"):
+                parts = s.split(":", 1)
+                if len(parts) == 2:
+                    cur["name"] = parts[1].strip()
+        if cur:
+            editions.append(cur)
+        # Fetch build + service pack build from first index via DISM
+        if editions:
+            try:
+                det = subprocess.check_output(
+                    ["dism.exe", "/English", "/Get-WimInfo", f"/WimFile:{path}", f"/Index:{editions[0]['index']}"],
+                    text=True, stderr=subprocess.STDOUT,
+                )
+                mv = re.search(r"^Version\s*:\s*([0-9.]+)", det, re.M)
+                ms = re.search(r"^ServicePack Build\s*:\s*(\d+)", det, re.M)
+                if mv:
+                    parts = mv.group(1).split(".")
+                    bstr = parts[2] if len(parts) >= 3 else mv.group(1)
+                    sp = ms.group(1) if ms else (parts[3] if len(parts) >= 4 else "")
+                    for e in editions:
+                        e["build"] = bstr
+                        e["sp_build"] = sp
+            except Exception:
+                pass
+        return editions
+
     out = subprocess.check_output(["wiminfo", path], text=True, stderr=subprocess.STDOUT)
     editions = []
     cur = None
@@ -100,7 +145,10 @@ def check_microsoft_latest():
         with urllib.request.urlopen(req, timeout=45) as resp:
             with open(cab, "wb") as f:
                 shutil.copyfileobj(resp, f)
-        subprocess.run(["cabextract", "-q", "-d", stage, cab], check=True)
+        if IS_WINDOWS:
+            subprocess.run(["expand.exe", cab, "-F:*", stage], check=True, stdout=subprocess.DEVNULL)
+        else:
+            subprocess.run(["cabextract", "-q", "-d", stage, cab], check=True)
         xml_path = os.path.join(stage, "products.xml")
         root = ET.parse(xml_path).getroot()
 
@@ -216,10 +264,22 @@ def download_and_update_wim(log_cb=None, progress_cb=None):
             pct = 58 + int(36 * (idx_i - 1) / len(to_export))
             prog(pct, f"Exporting [{idx_i}/{len(to_export)}] {ed_name} (LZX)…")
             log(f"Exporting ESD index {src_idx} ({ed_name}) -> WIM index {idx_i} ...")
-            subprocess.run(
-                ["wimlib-imagex", "export", esd_path, str(src_idx), out_wim, "--compress=LZX"],
-                check=True, stdout=subprocess.DEVNULL,
-            )
+            if IS_WINDOWS and not shutil.which("wimlib-imagex"):
+                subprocess.run(
+                    [
+                        "dism.exe", "/English", "/Export-Image",
+                        f"/SourceImageFile:{esd_path}",
+                        f"/SourceIndex:{src_idx}",
+                        f"/DestinationImageFile:{out_wim}",
+                        "/Compress:max", "/CheckIntegrity",
+                    ],
+                    check=True, stdout=subprocess.DEVNULL,
+                )
+            else:
+                subprocess.run(
+                    ["wimlib-imagex", "export", esd_path, str(src_idx), out_wim, "--compress=LZX"],
+                    check=True, stdout=subprocess.DEVNULL,
+                )
 
         # 4. Verify exported WIM indexes before replacing live payload
         prog(95, "Verifying new install.wim indexes…")
