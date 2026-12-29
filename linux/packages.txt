@@ -1,0 +1,87 @@
+# Packages for WipeBench 2.0 / 3.0 Linux partition image (Debian 13 trixie, main + non-free-firmware).
+# 100% open-source, zero licensed binaries, zero WinPE dependencies.
+# --- kernel + firmware
+linux-image-amd64
+firmware-linux-free
+firmware-misc-nonfree
+firmware-realtek
+firmware-iwlwifi
+firmware-intel-graphics
+firmware-intel-misc
+firmware-nvidia-graphics
+firmware-sof-signed
+firmware-atheros
+intel-microcode
+amd64-microcode
+# --- UEFI Secure Boot + GRUB (also used to generate P1 efi/ boot partition from scratch)
+grub-efi-amd64
+grub-efi-amd64-bin
+grub-efi-amd64-signed
+shim-signed
+efibootmgr
+# --- desktop kiosk + Chromium UI
+chromium
+xfce4
+xfce4-terminal
+lightdm
+lightdm-gtk-greeter
+xserver-xorg
+xserver-xorg-video-all
+xserver-xorg-input-all
+x11-xserver-utils
+x11-utils
+dbus-user-session
+fonts-dejavu-core
+# --- disk erase + Pure-Linux Windows 11 reimaging (Zero-WinPE)
+nwipe
+hdparm
+nvme-cli
+smartmontools
+gdisk
+parted
+dosfstools
+e2fsprogs
+ntfs-3g
+exfatprogs
+wimtools
+python3-hivex
+python3-yaml
+# --- multi-vendor driver extraction + custom payload crypto + helpers
+dmidecode
+pciutils
+usbutils
+lsof
+rsync
+curl
+wget
+git
+unzip
+p7zip-full
+cabextract
+innoextract
+zstd
+openssl
+jq
+python3
+nano
+less
+# --- themes
+adwaita-icon-theme
+greybird-gtk-theme
+# --- system plumbing + networking
+locales
+console-setup
+keyboard-configuration
+sudo
+ifupdown
+dhcpcd-base
+isc-dhcp-client
+wpasupplicant
+wireless-tools
+iw
+iproute2
+iputils-ping
+ca-certificates
+systemd-timesyncd
+rsyslog
+linux-sysctl-defaults

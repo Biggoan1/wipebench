@@ -1,0 +1,3 @@
+HandlePowerKey=ignore
+HandleLidSwitch=ignore
+HandleLidSwitchDocked=ignore

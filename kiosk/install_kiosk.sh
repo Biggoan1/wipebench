@@ -11,7 +11,7 @@ done
 clear || true
 
 echo "======================================================================"
-echo "   WIPEBENCH KIOSK INSTALLER (v2.4.7 · 2026.12.28.5)"
+echo "   WIPEBENCH KIOSK INSTALLER (v2.5.0 · 2026.12.29.1)"
 echo "======================================================================"
 echo ""
 
@@ -276,11 +276,21 @@ done
 
 echo "[5/6] Copying WipeBench master payload from USB stick (offline)..."
 IMG_DIR="/target/srv/wipebench/images"
-mkdir -p "$IMG_DIR/winpe" "$IMG_DIR/payload"
+mkdir -p "$IMG_DIR/efi" "$IMG_DIR/payload"
 
 if mountpoint -q /mnt/wb-winpe; then
-  echo "  - Copying WinPE boot files..."
-  rsync -a --exclude='WIPEBENCH_USB.lock' /mnt/wb-winpe/ "$IMG_DIR/winpe/"
+  echo "  - Copying UEFI GRUB boot files (efi/)..."
+  [ -d /mnt/wb-winpe/EFI/Boot ] && mkdir -p "$IMG_DIR/efi/EFI" && rsync -a /mnt/wb-winpe/EFI/Boot "$IMG_DIR/efi/EFI/"
+  [ -d /mnt/wb-winpe/boot/grub ] && mkdir -p "$IMG_DIR/efi/boot" && rsync -a /mnt/wb-winpe/boot/grub "$IMG_DIR/efi/boot/"
+fi
+
+# Apply optional stick branding (P3/Branding/) or keep installed Kiosk generic
+if [ -d /mnt/wb-ntfs/Branding ] && { [ -f /mnt/wb-ntfs/Branding/brand.json ] || [ -f /mnt/wb-ntfs/Branding/logo.png ]; }; then
+  echo "  - Applying organization branding from USB stick..."
+  mkdir -p /target/etc/wipebench-kiosk
+  cp -f /mnt/wb-ntfs/Branding/* /target/etc/wipebench-kiosk/ 2>/dev/null || true
+else
+  rm -rf /target/etc/wipebench-kiosk
 fi
 
 echo "  - Capturing Linux WipeBench partition ($USB_P2 -> linux-part.img, 8 GiB)..."

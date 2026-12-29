@@ -54,13 +54,13 @@ part_for() {
   if [[ "$disk" =~ [0-9]$ ]]; then echo "${disk}p${num}"; else echo "${disk}${num}"; fi
 }
 
-mkdir -p /mnt/wb-winpe /mnt/wb-ntfs /srv/wipebench/images /srv/wipebench/work /var/lib/dockwipe/certificates
+mkdir -p /mnt/wb-efi /mnt/wb-ntfs /srv/wipebench/images /srv/wipebench/work /var/lib/dockwipe/certificates
 
 if [ -n "$USB_DISK" ]; then
   USB_P1="$(part_for "$USB_DISK" 1)"
   USB_P3="$(part_for "$USB_DISK" 3)"
-  if ! mountpoint -q /mnt/wb-winpe; then
-    mount -o ro "$USB_P1" /mnt/wb-winpe 2>/dev/null || true
+  if ! mountpoint -q /mnt/wb-efi; then
+    mount -o ro "$USB_P1" /mnt/wb-efi 2>/dev/null || true
   fi
   if ! mountpoint -q /mnt/wb-ntfs; then
     if ! mount -t ntfs-3g -o rw "$USB_P3" /mnt/wb-ntfs 2>/dev/null; then
@@ -75,13 +75,19 @@ if [ -n "$USB_DISK" ]; then
         || true
     fi
   fi
-  if mountpoint -q /mnt/wb-winpe; then
-    ln -sfn /mnt/wb-winpe /srv/wipebench/images/winpe
+  if mountpoint -q /mnt/wb-efi; then
+    ln -sfn /mnt/wb-efi /srv/wipebench/images/efi
   fi
   if mountpoint -q /mnt/wb-ntfs; then
     ln -sfn /mnt/wb-ntfs /srv/wipebench/images/payload
     if [ -f /mnt/wb-ntfs/Kiosk/wipebench-image.json ]; then
       cp -f /mnt/wb-ntfs/Kiosk/wipebench-image.json /srv/wipebench/images/wipebench-image.json 2>/dev/null || true
+    fi
+    # Load optional organization branding from P3/Branding/ (works for both Linux- and Windows-built sticks!)
+    if [ -d /mnt/wb-ntfs/Branding ] && { [ -f /mnt/wb-ntfs/Branding/brand.json ] || [ -f /mnt/wb-ntfs/Branding/logo.png ]; }; then
+      mkdir -p /etc/wipebench-kiosk
+      cp -f /mnt/wb-ntfs/Branding/* /etc/wipebench-kiosk/ 2>/dev/null || true
+      log "Loaded organization branding from P3/Branding/"
     fi
     # Persist wipe logs & certificates right on the WipeBench USB stick when mounted RW
     if mkdir -p /mnt/wb-ntfs/Evidence/dockwipe/certificates 2>/dev/null; then

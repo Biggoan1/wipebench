@@ -14,6 +14,7 @@ Safety gates:
 import json, os, re, shutil, socket, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import brand as br
 import jmnvme as j
 import version as wbver
 
@@ -299,7 +300,7 @@ def list_disks(job_running=False, force_smart=False):
         is_usb = (tran == "usb")
         children = d.get("children") or []
         labels = [c.get("label") or "" for c in children]
-        is_wipebench = ("WIPEBENCHNTFS" in labels) or ("WINPE" in labels)
+        is_wipebench = ("WIPEBENCHNTFS" in labels) or ("WB_EFI" in labels) or ("WINPE" in labels)
         disk_mounted = _disk_has_mounts(d, path)
         stick_ver, stick_build = "", ""
         linux_up_to_date = False
@@ -474,7 +475,9 @@ def list_variants():
             "manifest_path": mp,
         })
     pay = os.path.join(IMAGE_ROOT, "payload")
+    efi_dir = os.path.join(IMAGE_ROOT, "efi")
     winpe = os.path.join(IMAGE_ROOT, "winpe")
+    has_efi = os.path.isdir(os.path.join(efi_dir, "EFI")) or os.path.isdir(os.path.join(winpe, "EFI"))
     drv = os.path.join(pay, "Drivers")
     gen = os.path.join(drv, ".generic")
     cust_kind, _ = _find_custom_payload(pay)
@@ -482,7 +485,8 @@ def list_variants():
     return {
         "image_root": IMAGE_ROOT,
         "variants": out,
-        "has_winpe": os.path.isdir(winpe),
+        "has_efi": has_efi,
+        "has_winpe": has_efi,
         "has_install_wim": os.path.isfile(wim),
         "install_wim_gb": round(os.path.getsize(wim) / 1e9, 2) if os.path.isfile(wim) else 0,
         "has_drivers": os.path.isdir(drv),
@@ -490,6 +494,63 @@ def list_variants():
         "has_custom": cust_kind != "none",
         "custom_encrypted": cust_kind == "encrypted",
     }
+
+
+def _stage_efi_boot(mnt1, mf, log_cb=None):
+    """Copy pure-GRUB UEFI boot tree (EFI/Boot + boot/grub, zero WinPE) onto P1."""
+    efi_dir = os.path.join(IMAGE_ROOT, mf.get("efi_dir", "efi"))
+    if not os.path.isdir(os.path.join(efi_dir, "EFI")):
+        efi_dir = os.path.join(IMAGE_ROOT, mf.get("winpe_dir", "winpe"))
+    if not os.path.isdir(os.path.join(efi_dir, "EFI")):
+        if log_cb:
+            log_cb("WARN: No efi/ boot tree found in image root — P1 may not boot!")
+        return
+    for sub in ("EFI/Boot", "boot/grub"):
+        src = os.path.join(efi_dir, sub)
+        if os.path.isdir(src):
+            dst = os.path.join(mnt1, sub)
+            os.makedirs(dst, exist_ok=True)
+            _copy_tree(
+                src, dst,
+                excludes=["$RECYCLE.BIN", "System Volume Information", "*.bak", "*.bak-*", "*.sad", "*.old", "*.orig"],
+                log_cb=log_cb,
+            )
+    eb_cfg = os.path.join(mnt1, "EFI", "Boot", "grub.cfg")
+    os.makedirs(os.path.dirname(eb_cfg), exist_ok=True)
+    with open(eb_cfg, "w", encoding="utf-8") as f:
+        f.write(
+            "if ! search --no-floppy --label --set=root WB_EFI ; then\n"
+            "  search --no-floppy --label --set=root WINPE\n"
+            "fi\n"
+            "set prefix=($root)/boot/grub\n"
+            "configfile $prefix/grub.cfg\n"
+        )
+    kiosk_grub = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grub.cfg")
+    if os.path.isfile(kiosk_grub):
+        dst_grub = os.path.join(mnt1, "boot", "grub", "grub.cfg")
+        os.makedirs(os.path.dirname(dst_grub), exist_ok=True)
+        shutil.copy2(kiosk_grub, dst_grub)
+    if log_cb:
+        log_cb("Pure-GRUB UEFI boot tree (EFI/Boot + boot/grub, zero WinPE) staged on P1.")
+
+
+def _stage_branding(mnt3, apply_brand=False, log_cb=None):
+    """Copy Kiosk organization branding to P3/Branding/ when opted in."""
+    if not apply_brand:
+        return False
+    b = br.load_brand()
+    if not b.get("is_branded"):
+        if log_cb:
+            log_cb("Apply Organization Branding checked, but Kiosk is currently generic — skipping.")
+        return False
+    dst = os.path.join(mnt3, "Branding")
+    os.makedirs(dst, exist_ok=True)
+    for p in (br.BRAND_JSON, br.BRAND_LOGO, br.BRAND_LOGO_META):
+        if os.path.isfile(p):
+            shutil.copy2(p, os.path.join(dst, os.path.basename(p)))
+    if log_cb:
+        log_cb(f"Organization branding ({b.get('org_name') or 'custom logo/accent'}) staged to P3/Branding/.")
+    return True
 
 
 def _patch_fat32_serial(part_dev, hex_serial, log_cb=None):
@@ -657,8 +718,8 @@ def _copy_tree(src, dst, excludes=None, delete=False, log_cb=None, progress_cb=N
 
 
 def build_stick(dev, variant="standard", drivers_mode="full", include_custom=False,
-                custom_passphrase="", skip_payload=False, log_cb=None, progress_cb=None):
-    """Partition, format, flash Linux image, copy WinPE & payload onto a USB stick."""
+                custom_passphrase="", skip_payload=False, apply_brand=False, log_cb=None, progress_cb=None):
+    """Partition, format, flash Linux image, copy pure-GRUB EFI & payload onto a USB stick."""
     t0 = time.time()
     def log(msg):
         if log_cb:
@@ -690,20 +751,20 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
 
     linux_mib = (linux_bytes + 1024 * 1024 - 1) // (1024 * 1024)
     p1_start = 1
-    p1_end = 1 + 2048  # 2 GiB
+    p1_end = 1 + 512  # 512 MiB pure-GRUB EFI partition (no WinPE!)
     p2_end = p1_end + linux_mib
 
     log(f"=== Building WipeBench ({variant}) on {dev} ({d['model']} {d['size_gb']} GB) ===")
-    log(f"Options: drivers={drivers_mode}, custom={include_custom}, skip_payload={skip_payload}")
+    log(f"Options: drivers={drivers_mode}, custom={include_custom}, brand={apply_brand}, skip_payload={skip_payload}")
 
-    prog(5, "Partitioning GPT")
+    prog(5, "Partitioning GPT (512 MiB EFI + 8 GiB Linux + NTFS)")
     _unmount_disk(dev, log_cb=log)
     _run(["wipefs", "-a", dev], log_cb=log)
     _run([
         "parted", "-s", dev,
         "mklabel", "gpt",
-        "mkpart", "WINPE", "fat32", f"{p1_start}MiB", f"{p1_end}MiB",
-        "set", "1", "msftdata", "on",
+        "mkpart", "WB_EFI", "fat32", f"{p1_start}MiB", f"{p1_end}MiB",
+        "set", "1", "esp", "on",
         "mkpart", "linux", "ext4", f"{p1_end}MiB", f"{p2_end}MiB",
         "mkpart", "WIPEBENCHNTFS", "ntfs", f"{p2_end}MiB", "100%",
         "set", "3", "msftdata", "on",
@@ -714,10 +775,8 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
 
     p1, p2, p3 = _part_path(dev, 1), _part_path(dev, 2), _part_path(dev, 3)
 
-    prog(12, "Formatting P1 (FAT32 WINPE) & P3 (NTFS)")
-    _run(["mkfs.vfat", "-F", "32", "-n", "WINPE", p1], log_cb=log)
-    if mf.get("winpe_vol_serial"):
-        _patch_fat32_serial(p1, mf["winpe_vol_serial"], log_cb=log)
+    prog(12, "Formatting P1 (FAT32 WB_EFI) & P3 (NTFS)")
+    _run(["mkfs.vfat", "-F", "32", "-n", "WB_EFI", p1], log_cb=log)
     _run(["mkfs.ntfs", "-Q", "-L", "WIPEBENCHNTFS", p3], log_cb=log)
 
     prog(20, f"Flashing {mf['linux_image']} (8 GiB raw) -> {p2}")
@@ -728,17 +787,10 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
     mnt1 = tempfile.mkdtemp(prefix="wb-p1-")
     mnt3 = tempfile.mkdtemp(prefix="wb-p3-")
     try:
-        prog(45, "Copying WinPE boot files to P1")
+        prog(45, "Copying pure-GRUB UEFI boot files to P1")
         _run(["mount", p1, mnt1], log_cb=log)
-        winpe_dir = os.path.join(IMAGE_ROOT, mf.get("winpe_dir", "winpe"))
-        if os.path.isdir(winpe_dir):
-            _copy_tree(
-                winpe_dir, mnt1,
-                excludes=["$RECYCLE.BIN", "System Volume Information", "*.bak", "*.bak-*", "*.sad", "*.old", "*.orig", "err.txt"],
-                log_cb=log,
-            )
-            log("WinPE copied to P1.")
-        _write_lock(mnt1, "winpe", mf, variant, drivers_mode, skip_payload, include_custom)
+        _stage_efi_boot(mnt1, mf, log_cb=log)
+        _write_lock(mnt1, "efi", mf, variant, drivers_mode, skip_payload, include_custom)
 
         prog(55, "Mounting P3 (WIPEBENCHNTFS)")
         _run(["mount", "-t", "ntfs-3g", p3, mnt3], log_cb=log)
@@ -801,6 +853,9 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
             if include_custom:
                 prog(92, "Staging Custom Payload")
                 _stage_custom_payload(pay_dir, mnt3, passphrase=custom_passphrase, log_cb=log)
+
+        if apply_brand:
+            _stage_branding(mnt3, apply_brand=True, log_cb=log)
 
         _write_lock(mnt3, "payload", mf, variant, drivers_mode, skip_payload, include_custom)
         prog(96, "Syncing and unmounting partitions")
@@ -886,8 +941,8 @@ def sync_drivers_to_stick(dev, drivers_mode="full", log_cb=None, progress_cb=Non
 
 
 def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=False, include_kiosk=True,
-                  include_custom=False, custom_passphrase="", force_p2=False, log_cb=None, progress_cb=None):
-    """Upgrade an existing WipeBench USB stick in-place (P1 WinPE/GRUB + P2 Linux + P3 Tools/Kiosk/Drivers) while preserving Evidence/."""
+                  include_custom=False, custom_passphrase="", force_p2=False, apply_brand=False, log_cb=None, progress_cb=None):
+    """Upgrade an existing WipeBench USB stick in-place (P1 EFI/GRUB + P2 Linux + P3 Tools/Kiosk/Drivers) while preserving Evidence/."""
     t0 = time.time()
     def log(msg):
         if log_cb:
@@ -947,9 +1002,9 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
         _run(["mount", p1, mnt1], log_cb=log)
         _run(["mount", "-t", "ntfs-3g", p3, mnt3], log_cb=log)
         has_lock = os.path.isfile(os.path.join(mnt1, "WIPEBENCH_USB.lock")) or os.path.isfile(os.path.join(mnt3, "WIPEBENCH_USB.lock"))
-        has_labels = ("WINPE" in (d.get("labels") or [])) or ("WIPEBENCHNTFS" in (d.get("labels") or []))
+        has_labels = ("WB_EFI" in (d.get("labels") or [])) or ("WINPE" in (d.get("labels") or [])) or ("WIPEBENCHNTFS" in (d.get("labels") or []))
         if not (has_lock or has_labels):
-            raise RuntimeError(f"{dev} has no WIPEBENCH_USB.lock or WINPE/WIPEBENCHNTFS labels — refusing to upgrade non-WipeBench disk!")
+            raise RuntimeError(f"{dev} has no WIPEBENCH_USB.lock or WB_EFI/WIPEBENCHNTFS labels — refusing to upgrade non-WipeBench disk!")
 
         # Check existing stick Linux version & SHA-256 before reflashing 8 GiB P2
         existing_lock = {}
@@ -974,22 +1029,20 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
         )
         log(f"Version check: stick={stick_ver or 'unknown'} ({stick_build or '-'}) vs Kiosk=v{wbver.VERSION} ({wbver.BUILD})")
 
-        # 1. Update P1 (WINPE + HiDPI GRUB + bottom Live/Install Kiosk entries)
-        prog(15, "Updating P1 (WinPE + HiDPI GRUB menu)")
-        winpe_dir = os.path.join(IMAGE_ROOT, mf.get("winpe_dir", "winpe"))
-        if os.path.isdir(winpe_dir):
-            _copy_tree(
-                winpe_dir, mnt1,
-                excludes=["$RECYCLE.BIN", "System Volume Information", "*.bak", "*.bak-*", "*.sad", "*.old", "*.orig", "err.txt"],
-                log_cb=log,
-            )
-            log("P1 WinPE & GRUB updated.")
-        _write_lock(mnt1, "winpe", mf, variant, drivers_mode, False, False)
+        # 1. Update P1 (pure-GRUB UEFI boot tree, removing legacy WinPE bloat if present)
+        prog(15, "Updating P1 (pure-GRUB UEFI boot + HiDPI menu)")
+        _stage_efi_boot(mnt1, mf, log_cb=log)
+        for legacy in ("sources", "SMS", "DellCleaner.ps1", "SurfaceDataEraser.ps1", "bootmgr", "bootmgr.efi"):
+            lp_old = os.path.join(mnt1, legacy)
+            if os.path.isdir(lp_old):
+                shutil.rmtree(lp_old, ignore_errors=True)
+            elif os.path.isfile(lp_old):
+                try:
+                    os.remove(lp_old)
+                except OSError:
+                    pass
+        _write_lock(mnt1, "efi", mf, variant, drivers_mode, False, include_custom)
         subprocess.run(["umount", mnt1], check=True)
-
-        # Ensure FAT32 BPB serial matches grub.cfg
-        if mf.get("winpe_vol_serial"):
-            _patch_fat32_serial(p1, mf["winpe_vol_serial"], log_cb=log)
 
         # 2. Reflash P2 (Linux Live/Install Kiosk + nwipe engine) — skip 8 GiB dd if already current!
         if p2_current:
@@ -1049,6 +1102,9 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
         if include_custom:
             prog(94, "Staging Custom Payload")
             _stage_custom_payload(pay_dir, mnt3, passphrase=custom_passphrase, log_cb=log)
+
+        if apply_brand:
+            _stage_branding(mnt3, apply_brand=True, log_cb=log)
 
         _write_lock(mnt3, "payload", mf, variant, drivers_mode, False, include_custom)
         prog(96, "Syncing and unmounting")

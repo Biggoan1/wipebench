@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Exec=xfce4-terminal --title="WipeBench Auto-Wipe" -e /opt/wipebench/auto_wipe.sh
+Name=WipeBench Auto-Wipe
+Comment=Automatically runs BIOS clear + drive wipe at login
+X-GNOME-Autostart-enabled=true
