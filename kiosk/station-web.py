@@ -700,7 +700,13 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         <div id="disk-list">Loading disks…</div>
       </div>
       <div class="card">
-        <h2><span>Build / Sync Options</span><button type="button" class="btn sm" onclick="openCustomBuilder()">Build / Edit Custom Payload</button></h2>
+        <h2>
+          <span>Build / Sync Options</span>
+          <div class="row" style="gap:6px">
+            <button type="button" class="btn sm" onclick="openStickWifiModal()">Boot Stick Wi-Fi</button>
+            <button type="button" class="btn sm" onclick="openCustomBuilder()">Build / Edit Custom Payload</button>
+          </div>
+        </h2>
         <div style="display:flex;flex-direction:column;gap:12px">
           <div>
             <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Linux Image Variant</div>
@@ -732,6 +738,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
             </div>
           </div>
           <div class="row">
+            <label class="chk" id="b-wifi-wrap"><input type="checkbox" id="b-incwifi" onchange="_stickWifiTouched=true"> <span id="b-wifi-lbl">Include Boot Stick Wi-Fi (none configured)</span></label>
             <label class="chk"><input type="checkbox" id="b-skippay"> Skip Payload (EFI + Linux only)</label>
             <label class="chk"><input type="checkbox" id="b-upgwim"> Update install.wim on Upgrade</label>
           </div>
@@ -1004,6 +1011,61 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
   </div>
 </div>
 
+<!-- Boot Stick Wi-Fi Modal -->
+<div id="stick-wifi-modal" style="display:none;position:fixed;inset:0;z-index:1760;background:rgba(0,0,0,.68);align-items:center;justify-content:center;padding:12px">
+  <div class="card" style="width:100%;max-width:680px;max-height:90vh;overflow-y:auto;margin:0;box-shadow:0 18px 44px rgba(0,0,0,.5)">
+    <h2 style="margin-bottom:8px">
+      <span>Boot Stick Wi-Fi Configuration</span>
+      <button type="button" class="btn sm" onclick="closeStickWifiModal()">Close</button>
+    </h2>
+    <div style="color:var(--muted);font-size:13px;margin-bottom:12px">
+      Configure Wi-Fi networks staged onto <b>WIPEBENCHNTFS\Wifi\stick-wifi.json</b> when building or upgrading a USB stick. Booted Live USB sticks auto-connect on startup, and installed Linux Kiosks inherit these networks automatically. Your OS image stays 100% generic.
+    </div>
+
+    <div style="margin-bottom:12px;padding:10px;background:var(--panel2);border-radius:8px;border:1px solid var(--border)">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
+        <span style="font-size:12px;color:var(--muted);font-weight:700" id="sw-host-hdr">Copy Saved Host Wi-Fi Profiles</span>
+        <button type="button" class="btn sm" onclick="loadHostWifiProfiles()">Refresh Profiles</button>
+      </div>
+      <div id="sw-host-list" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">
+        <span style="color:var(--muted);font-size:13px">Loading saved Wi-Fi profiles…</span>
+      </div>
+      <div class="row" style="gap:8px;align-items:center">
+        <button type="button" class="btn sm primary" id="sw-btn-import" onclick="importSelectedHostWifi()" disabled>Import Selected Wi-Fi</button>
+        <span id="sw-import-msg" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+    </div>
+
+    <div style="margin-bottom:12px">
+      <div style="font-size:12px;color:var(--muted);font-weight:700;margin-bottom:6px">Saved Boot Stick Wi-Fi Networks</div>
+      <div id="sw-saved-list" style="display:flex;flex-direction:column;gap:6px">
+        <span style="color:var(--muted);font-size:13px">No Boot Stick Wi-Fi networks configured yet.</span>
+      </div>
+    </div>
+
+    <div style="padding:10px;background:var(--panel2);border-radius:8px;border:1px solid var(--border)">
+      <div style="font-size:12px;color:var(--muted);font-weight:700;margin-bottom:8px">Add / Update Network Manually</div>
+      <div class="grid2" style="gap:10px;margin-bottom:8px">
+        <div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Wi-Fi SSID</div>
+          <input type="text" id="sw-ssid" data-osk="1" placeholder="e.g. LabWiFi" style="width:100%">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Passphrase (blank = Open)</div>
+          <div class="row" style="flex-wrap:nowrap">
+            <input type="text" class="secret-masked" id="sw-psk" data-osk="1" placeholder="WPA2/WPA3 password" style="flex:1;min-width:0" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true">
+            <button type="button" class="btn sm" onclick="toggleSecret('sw-psk', this)">Show</button>
+          </div>
+        </div>
+      </div>
+      <div class="row" style="gap:8px;align-items:center">
+        <button type="button" class="btn sm primary" onclick="addManualStickWifi()">Save Network</button>
+        <span id="sw-msg" style="font-size:12px"></span>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Custom Payload Builder Modal -->
 <div id="custom-builder-modal" style="display:none;position:fixed;inset:0;z-index:1750;background:rgba(0,0,0,.68);align-items:center;justify-content:center;padding:12px">
   <div class="card" style="width:100%;max-width:740px;max-height:90vh;overflow-y:auto;margin:0;box-shadow:0 18px 44px rgba(0,0,0,.5)">
@@ -1032,6 +1094,14 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
     <div style="margin-bottom:10px">
       <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Payload Name (e.g. Default, Home Lab, Work Fleet)</div>
       <input type="text" id="cb-name" data-osk="1" placeholder="Default" style="width:100%">
+    </div>
+
+    <div class="row" style="gap:8px;align-items:center;margin-bottom:6px">
+      <span style="font-size:12px;color:var(--muted)">Copy Host Wi-Fi into Payload:</span>
+      <select id="cb-host-wifi-pick" style="flex:1;min-width:160px;font-size:13px;padding:4px 8px" onchange="fillCustomWifiFromHost(this)">
+        <option value="">-- Copy saved Wi-Fi profile --</option>
+      </select>
+      <span id="cb-host-wifi-msg" style="font-size:12px;color:var(--muted)"></span>
     </div>
 
     <div class="grid2" style="gap:10px;margin-bottom:10px">
@@ -1687,11 +1757,193 @@ document.addEventListener('keydown', e => {
     else if (e.key === 'Enter') { e.preventDefault(); submitCustomPass(); }
     return;
   }
+  const swmod = document.getElementById('stick-wifi-modal');
+  if (swmod && swmod.style.display === 'flex' && e.key === 'Escape') {
+    e.preventDefault(); closeStickWifiModal();
+    return;
+  }
   const bmod = document.getElementById('custom-builder-modal');
   if (bmod && bmod.style.display === 'flex' && e.key === 'Escape') {
     e.preventDefault(); closeCustomBuilder();
   }
 });
+
+let stickWifiCache = {networks: [], count: 0};
+let _stickWifiTouched = false;
+
+function updateStickWifiBuildUI(info){
+  stickWifiCache = info || {networks: [], count: 0};
+  const nets = stickWifiCache.networks || [];
+  const cb = document.getElementById('b-incwifi');
+  const lbl = document.getElementById('b-wifi-lbl');
+  if (!cb || !lbl) return;
+  if (nets.length > 0) {
+    const names = nets.map(n => n.ssid).slice(0, 3).join(', ') + (nets.length > 3 ? ` +${nets.length - 3}` : '');
+    lbl.textContent = `Include Boot Stick Wi-Fi (${names})`;
+    cb.disabled = false;
+    if (!_stickWifiTouched) cb.checked = true;
+  } else {
+    lbl.textContent = 'Include Boot Stick Wi-Fi (none configured)';
+    cb.checked = false;
+    cb.disabled = true;
+  }
+}
+function openStickWifiModal(){
+  document.getElementById('sw-msg').innerHTML = '';
+  document.getElementById('sw-import-msg').innerHTML = '';
+  document.getElementById('sw-ssid').value = '';
+  document.getElementById('sw-psk').value = '';
+  document.getElementById('stick-wifi-modal').style.display = 'flex';
+  loadStickWifiConfig();
+  loadHostWifiProfiles();
+}
+function closeStickWifiModal(){
+  document.getElementById('stick-wifi-modal').style.display = 'none';
+  document.getElementById('sw-psk').value = '';
+}
+function renderStickWifiList(){
+  const el = document.getElementById('sw-saved-list');
+  if (!el) return;
+  const nets = stickWifiCache.networks || [];
+  if (!nets.length) {
+    el.innerHTML = '<span style="color:var(--muted);font-size:13px">No Boot Stick Wi-Fi networks configured yet.</span>';
+    return;
+  }
+  el.innerHTML = nets.map(n => `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;background:var(--panel2);border:1px solid var(--border);border-radius:7px">
+      <div>
+        <span style="font-weight:700">${esc(n.ssid)}</span>
+        <span class="badge ${n.has_psk ? 'teal' : 'amber'}" style="margin-left:6px">${n.has_psk ? esc((n.security || 'wpa2').toUpperCase()) : 'OPEN'}</span>
+      </div>
+      <button type="button" class="btn sm danger" data-ssid="${esc(n.ssid)}" onclick="removeStickWifi(this.dataset.ssid)">Remove</button>
+    </div>`).join('');
+}
+async function loadStickWifiConfig(){
+  try {
+    const r = await api('/api/wifi/stick');
+    updateStickWifiBuildUI(r);
+    renderStickWifiList();
+  } catch(e){
+    const el = document.getElementById('sw-saved-list');
+    if (el) el.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+  }
+}
+async function loadHostWifiProfiles(){
+  const list = document.getElementById('sw-host-list');
+  const hdr = document.getElementById('sw-host-hdr');
+  if (!list) return;
+  list.innerHTML = '<span style="color:var(--muted);font-size:13px">Loading saved Wi-Fi profiles…</span>';
+  try {
+    const r = await api('/api/wifi/host-profiles');
+    if (hdr) {
+      hdr.textContent = r.platform === 'windows'
+        ? 'Copy Saved Windows Wi-Fi Profiles (1-Click Import)'
+        : 'Copy Saved Linux Wi-Fi Profiles (1-Click Import)';
+    }
+    const profs = r.profiles || [];
+    if (!profs.length) {
+      list.innerHTML = '<span style="color:var(--muted);font-size:13px">No saved Wi-Fi profiles found on this computer. Add one manually below.</span>';
+      updateHostWifiBtn();
+      return;
+    }
+    const savedSet = new Set((stickWifiCache.networks || []).map(n => n.ssid.toLowerCase()));
+    list.innerHTML = profs.map(p => {
+      const already = savedSet.has(p.ssid.toLowerCase());
+      return `<label class="chk" style="padding:6px 10px;font-size:13px"><input type="checkbox" class="sw-host-chk" value="${esc(p.ssid)}" onchange="updateHostWifiBtn()"> ${esc(p.ssid)}${already ? ' <span class="badge green" style="margin-left:4px">Saved</span>' : ''}</label>`;
+    }).join('');
+    updateHostWifiBtn();
+  } catch(e){
+    list.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+    updateHostWifiBtn();
+  }
+}
+function updateHostWifiBtn(){
+  const btn = document.getElementById('sw-btn-import');
+  if (!btn) return;
+  const n = document.querySelectorAll('.sw-host-chk:checked').length;
+  btn.disabled = n === 0;
+  btn.textContent = n > 0 ? `Import Selected Wi-Fi (${n})` : 'Import Selected Wi-Fi';
+}
+async function importSelectedHostWifi(){
+  const ssids = Array.from(document.querySelectorAll('.sw-host-chk:checked')).map(c => c.value);
+  const msg = document.getElementById('sw-import-msg');
+  if (!ssids.length) return;
+  msg.innerHTML = '<span class="badge amber">Importing…</span>';
+  try {
+    const r = await api('/api/wifi/import-host', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ssids})});
+    _stickWifiTouched = false;
+    updateStickWifiBuildUI(r);
+    renderStickWifiList();
+    loadHostWifiProfiles();
+    const okN = (r.imported || []).length;
+    const errs = r.errors || [];
+    if (errs.length) {
+      msg.innerHTML = `<span class="badge amber">Imported ${okN}; skipped: ${esc(errs.join('; '))}</span>`;
+    } else {
+      msg.innerHTML = `<span class="badge green">Imported ${okN} network${okN===1?'':'s'} ✓</span>`;
+    }
+  } catch(e){
+    msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+  }
+}
+async function addManualStickWifi(){
+  const ssid = (document.getElementById('sw-ssid').value || '').trim();
+  const psk = document.getElementById('sw-psk').value || '';
+  const msg = document.getElementById('sw-msg');
+  if (!ssid) { msg.innerHTML = '<span class="badge red">SSID is required.</span>'; return; }
+  msg.innerHTML = '<span class="badge amber">Saving…</span>';
+  try {
+    const r = await api('/api/wifi/stick/add', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ssid, psk})});
+    _stickWifiTouched = false;
+    updateStickWifiBuildUI(r);
+    renderStickWifiList();
+    loadHostWifiProfiles();
+    document.getElementById('sw-ssid').value = '';
+    document.getElementById('sw-psk').value = '';
+    msg.innerHTML = `<span class="badge green">Saved ${esc(ssid)} ✓</span>`;
+  } catch(e){
+    msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+  }
+}
+async function removeStickWifi(ssid){
+  if (!ssid) return;
+  try {
+    const r = await api('/api/wifi/stick/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ssid})});
+    updateStickWifiBuildUI(r);
+    renderStickWifiList();
+    loadHostWifiProfiles();
+  } catch(e){ alert(e.message); }
+}
+async function loadCustomHostWifiPicker(){
+  const sel = document.getElementById('cb-host-wifi-pick');
+  const msg = document.getElementById('cb-host-wifi-msg');
+  if (!sel) return;
+  if (msg) msg.textContent = '';
+  try {
+    const r = await api('/api/wifi/host-profiles');
+    const profs = r.profiles || [];
+    const label = r.platform === 'windows' ? 'Windows Wi-Fi' : 'Host Wi-Fi';
+    sel.innerHTML = `<option value="">-- Copy from saved ${label} (${profs.length}) --</option>` +
+      profs.map(p => `<option value="${esc(p.ssid)}">${esc(p.ssid)}</option>`).join('');
+  } catch(e){
+    sel.innerHTML = '<option value="">-- Host Wi-Fi unavailable --</option>';
+  }
+}
+async function fillCustomWifiFromHost(sel){
+  const ssid = sel ? sel.value : '';
+  const msg = document.getElementById('cb-host-wifi-msg');
+  if (!ssid) return;
+  if (msg) msg.innerHTML = '<span class="badge amber">Reading…</span>';
+  try {
+    const r = await api('/api/wifi/host-profile', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ssid})});
+    document.getElementById('cb-wifi-ssid').value = r.ssid || ssid;
+    document.getElementById('cb-wifi-pass').value = r.psk || '';
+    if (msg) msg.innerHTML = `<span class="badge green">Copied ${esc(r.ssid || ssid)} ✓</span>`;
+  } catch(e){
+    if (msg) msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
+  }
+  sel.value = '';
+}
 
 function populateCustomPayloadSelects(){
   const bsel = document.getElementById('b-custom-select');
@@ -1743,6 +1995,7 @@ function openCustomBuilder(){
   }
   document.getElementById('custom-builder-modal').style.display = 'flex';
   loadCustomUsbList();
+  loadCustomHostWifiPicker();
 }
 function closeCustomBuilder(){
   _cbUnlockedId = '';
@@ -1921,6 +2174,7 @@ async function confirmBuild(){
   const brandProfile = (document.getElementById('b-brand-select') || {}).value || '';
   const bpObj = brandProfiles.find(x => x.id === brandProfile);
   const skippay = document.getElementById('b-skippay').checked;
+  const incWifi = !!(document.getElementById('b-incwifi') && document.getElementById('b-incwifi').checked && (stickWifiCache.count || 0) > 0);
   let customPass = '';
   if (custom && !skippay && (!cpObj || cpObj.encrypted)) {
     const pw = await promptCustomPassphrase(customId);
@@ -1929,10 +2183,11 @@ async function confirmBuild(){
   }
   const cpLbl = custom ? `, +Custom:${cpObj ? cpObj.name : customId}` : '';
   const bpLbl = brandProfile ? `, +Brand:${bpObj ? bpObj.name : brandProfile}` : '';
-  if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers}${cpLbl}${bpLbl})?`)) return;
+  const wifiLbl = incWifi && !skippay ? `, +WiFi:${stickWifiCache.count}` : '';
+  if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers}${cpLbl}${bpLbl}${wifiLbl})?`)) return;
   try {
     await api('/api/build/start', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_custom:custom, custom_payload:customId, custom_passphrase:customPass, skip_payload:skippay, apply_brand:!!brandProfile, brand_profile:brandProfile})});
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_custom:custom, custom_payload:customId, custom_passphrase:customPass, skip_payload:skippay, apply_brand:!!brandProfile, brand_profile:brandProfile, include_wifi:incWifi})});
     pollJob();
     scrollToBuildLog();
   } catch(e){ alert(e.message); }
@@ -1943,6 +2198,7 @@ async function confirmUpgrade(){
   const variant = document.getElementById('b-variant').value;
   const drivers = document.getElementById('b-drivers').value;
   const upgWim = document.getElementById('b-upgwim').checked;
+  const incWifi = !!(document.getElementById('b-incwifi') && document.getElementById('b-incwifi').checked && (stickWifiCache.count || 0) > 0);
   const customId = (document.getElementById('b-custom-select') || {}).value || '';
   const custom = !!customId;
   const cpObj = customPayloads.find(x => x.id === customId);
@@ -1963,18 +2219,19 @@ async function confirmUpgrade(){
   }
   const cpLbl = custom ? `, +Custom:${cpObj ? cpObj.name : customId}` : '';
   const bpLbl = brandProfile ? `, +Brand:${bpObj ? bpObj.name : brandProfile}` : '';
+  const wifiLbl = incWifi ? `, +WiFi:${stickWifiCache.count}` : '';
   let msg;
   if (chk && chk.up_to_date) {
-    msg = `Stick ${d.path} (${d.model}) is ALREADY on the latest version (v${chk.stick_version} · build ${chk.stick_build}, ${variant}).\n\nClick OK to still sync P1/Tools/Kiosk/Drivers (${drivers}${cpLbl}${bpLbl}) — the 8 GiB Linux reflash will be skipped — or Cancel to skip.`;
+    msg = `Stick ${d.path} (${d.model}) is ALREADY on the latest version (v${chk.stick_version} · build ${chk.stick_build}, ${variant}).\n\nClick OK to still sync P1/Tools/Kiosk/Drivers (${drivers}${cpLbl}${bpLbl}${wifiLbl}) — the 8 GiB Linux reflash will be skipped — or Cancel to skip.`;
   } else {
     const cur = (chk && chk.stick_version) ? `v${chk.stick_version} (${chk.stick_build})` : 'older / unknown';
     const lat = chk ? `v${chk.kiosk_version} (${chk.kiosk_build})` : 'latest';
-    msg = `Update available on ${d.path} (${d.model}):\n  Stick: ${cur}\n  Kiosk: ${lat}\n\nUpgrade in-place? Updates EFI/GRUB + Linux (${variant}) + Tools + Kiosk + Drivers (${drivers}${cpLbl}${bpLbl}) while keeping Evidence/.`;
+    msg = `Update available on ${d.path} (${d.model}):\n  Stick: ${cur}\n  Kiosk: ${lat}\n\nUpgrade in-place? Updates EFI/GRUB + Linux (${variant}) + Tools + Kiosk + Drivers (${drivers}${cpLbl}${bpLbl}${wifiLbl}) while keeping Evidence/.`;
   }
   if(!confirm(msg)) return;
   try {
     await api('/api/build/upgrade', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_wim:upgWim, include_kiosk:true, include_custom:custom, custom_payload:customId, custom_passphrase:customPass, apply_brand:!!brandProfile, brand_profile:brandProfile})});
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_wim:upgWim, include_kiosk:true, include_custom:custom, custom_payload:customId, custom_passphrase:customPass, apply_brand:!!brandProfile, brand_profile:brandProfile, include_wifi:incWifi})});
     pollJob();
     scrollToBuildLog();
   } catch(e){ alert(e.message); }
@@ -2786,6 +3043,7 @@ async function loadSys(){
     customEncrypted = !!vinfo.custom_encrypted;
     customPayloads = vinfo.custom_payloads || [];
     populateCustomPayloadSelects();
+    updateStickWifiBuildUI(vinfo.stick_wifi || {networks: [], count: 0});
     const br = s.brand || {};
     activeBrandCache = br;
     brandProfiles = vinfo.brand_profiles || [];
@@ -3036,6 +3294,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, nm.scan_wifi())
             if p == "/api/net/portal":
                 return self._json(200, nm.check_captive_portal())
+            if p == "/api/wifi/stick":
+                return self._json(200, nm.load_stick_wifi(mask_psk=True))
+            if p == "/api/wifi/host-profiles":
+                return self._json(200, nm.list_host_wifi_profiles())
             if p == "/api/export/usb":
                 return self._json(200, ue.list_usb_targets())
             if p == "/api/wim/info":
@@ -3136,6 +3398,7 @@ class Handler(BaseHTTPRequestHandler):
                 skip_payload = bool(body.get("skip_payload", False))
                 brand_profile = body.get("brand_profile", "")
                 apply_brand = bool(body.get("apply_brand", False)) or bool(brand_profile)
+                include_wifi = bool(body.get("include_wifi", False))
                 if include_custom and not skip_payload:
                     sb.verify_custom_passphrase(custom_passphrase, payload_id=custom_payload)
                 _start_job(
@@ -3146,6 +3409,7 @@ class Handler(BaseHTTPRequestHandler):
                         include_custom=include_custom, custom_payload=custom_payload,
                         custom_passphrase=custom_passphrase,
                         skip_payload=skip_payload, apply_brand=apply_brand, brand_profile=brand_profile,
+                        include_wifi=include_wifi,
                         log_cb=_job_log, progress_cb=_job_prog,
                     ),
                 )
@@ -3168,6 +3432,7 @@ class Handler(BaseHTTPRequestHandler):
                 force_p2 = bool(body.get("force_p2", False))
                 brand_profile = body.get("brand_profile", "")
                 apply_brand = bool(body.get("apply_brand", False)) or bool(brand_profile)
+                include_wifi = bool(body.get("include_wifi", False))
                 if include_custom:
                     sb.verify_custom_passphrase(custom_passphrase, payload_id=custom_payload)
                 _start_job(
@@ -3179,6 +3444,7 @@ class Handler(BaseHTTPRequestHandler):
                         include_custom=include_custom, custom_payload=custom_payload,
                         custom_passphrase=custom_passphrase,
                         force_p2=force_p2, apply_brand=apply_brand, brand_profile=brand_profile,
+                        include_wifi=include_wifi,
                         log_cb=_job_log, progress_cb=_job_prog,
                     ),
                 )
@@ -3306,6 +3572,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, nm.open_captive_portal(body.get("url", "")))
             if p == "/api/net/close-portal":
                 return self._json(200, nm.close_captive_portal())
+            if p == "/api/wifi/stick/add":
+                return self._json(200, nm.add_stick_wifi(
+                    body.get("ssid", ""), body.get("psk", ""), body.get("security", ""),
+                ))
+            if p == "/api/wifi/stick/delete":
+                return self._json(200, nm.delete_stick_wifi(body.get("ssid", "")))
+            if p == "/api/wifi/import-host":
+                return self._json(200, nm.import_host_wifi_profiles(body.get("ssids") or []))
+            if p == "/api/wifi/host-profile":
+                return self._json(200, nm.get_host_wifi_profile(body.get("ssid", "")))
             if p == "/api/export/usb":
                 return self._json(200, ue.export_logs(body.get("part", "")))
             if p == "/api/wim/update":

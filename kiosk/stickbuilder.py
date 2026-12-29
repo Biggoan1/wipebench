@@ -16,6 +16,7 @@ import hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile, time, u
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import brand as br
 import jmnvme as j
+import netmanager as nm
 import version as wbver
 
 IS_WINDOWS = (os.name == "nt")
@@ -762,6 +763,7 @@ def list_variants():
         "custom_encrypted": cust_kind == "encrypted",
         "custom_payloads": custom_list,
         "brand_profiles": br.list_profiles(),
+        "stick_wifi": nm.load_stick_wifi(mask_psk=True),
     }
 
 
@@ -822,6 +824,25 @@ def _stage_branding(mnt3, apply_brand=False, brand_profile="", log_cb=None):
     cfg = br._load_dir(pdir)
     if log_cb:
         log_cb(f"Organization branding '{cfg.get('org_name') or pid}' staged to P3/Branding/.")
+    return True
+
+
+def _stage_stick_wifi(mnt3, include_wifi=False, log_cb=None):
+    """Copy saved Boot Stick Wi-Fi config (stick-wifi.json) to P3/Wifi/stick-wifi.json."""
+    if not include_wifi:
+        return False
+    src = nm.stick_wifi_path()
+    info = nm.load_stick_wifi(mask_psk=True)
+    if not os.path.isfile(src) or not info.get("count"):
+        if log_cb:
+            log_cb("Boot Stick Wi-Fi requested but no networks are saved — skipping.")
+        return False
+    dst_dir = os.path.join(mnt3, "Wifi")
+    os.makedirs(dst_dir, exist_ok=True)
+    shutil.copy2(src, os.path.join(dst_dir, "stick-wifi.json"))
+    if log_cb:
+        ssids = ", ".join(n["ssid"] for n in info["networks"])
+        log_cb(f"Staged Boot Stick Wi-Fi ({info['count']} network(s): {ssids}) -> P3/Wifi/stick-wifi.json")
     return True
 
 
@@ -990,7 +1011,7 @@ def _copy_tree(src, dst, excludes=None, delete=False, log_cb=None, progress_cb=N
 
 
 def build_stick(dev, variant="standard", drivers_mode="full", include_custom=False,
-                custom_payload="", custom_passphrase="", skip_payload=False, apply_brand=False, brand_profile="", log_cb=None, progress_cb=None):
+                custom_payload="", custom_passphrase="", skip_payload=False, apply_brand=False, brand_profile="", include_wifi=False, log_cb=None, progress_cb=None):
     """Partition, format, flash Linux image, copy pure-GRUB EFI & payload onto a USB stick."""
     t0 = time.time()
     def log(msg):
@@ -1028,6 +1049,8 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
             bdir = br.get_profile_dir(bp_id)
             if bdir:
                 args += ["-ApplyBrand", "-BrandDir", bdir]
+        if include_wifi and os.path.isfile(nm.stick_wifi_path()) and nm.load_stick_wifi(mask_psk=True).get("count"):
+            args += ["-WifiConfigFile", nm.stick_wifi_path()]
         prog(5, f"Launching Build-WipeBenchUSB.ps1 on Disk {dnum}…")
         _run_win_build_ps1(args, env_extra=env_extra, log_cb=log, progress_cb=prog)
         elapsed = round(time.time() - t0, 1)
@@ -1162,6 +1185,8 @@ def build_stick(dev, variant="standard", drivers_mode="full", include_custom=Fal
 
         if bp_id:
             _stage_branding(mnt3, brand_profile=bp_id, log_cb=log)
+        if include_wifi:
+            _stage_stick_wifi(mnt3, include_wifi=True, log_cb=log)
 
         _write_lock(mnt3, "payload", mf, variant, drivers_mode, skip_payload, use_custom)
         prog(96, "Syncing and unmounting partitions")
@@ -1258,7 +1283,7 @@ def sync_drivers_to_stick(dev, drivers_mode="full", log_cb=None, progress_cb=Non
 
 
 def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=False, include_kiosk=True,
-                  include_custom=False, custom_payload="", custom_passphrase="", force_p2=False, apply_brand=False, brand_profile="", log_cb=None, progress_cb=None):
+                  include_custom=False, custom_payload="", custom_passphrase="", force_p2=False, apply_brand=False, brand_profile="", include_wifi=False, log_cb=None, progress_cb=None):
     """Upgrade an existing WipeBench USB stick in-place (P1 EFI/GRUB + P2 Linux + P3 Tools/Kiosk/Drivers) while preserving Evidence/."""
     t0 = time.time()
     def log(msg):
@@ -1298,6 +1323,8 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
             bdir = br.get_profile_dir(bp_id)
             if bdir:
                 args += ["-ApplyBrand", "-BrandDir", bdir]
+        if include_wifi and os.path.isfile(nm.stick_wifi_path()) and nm.load_stick_wifi(mask_psk=True).get("count"):
+            args += ["-WifiConfigFile", nm.stick_wifi_path()]
         prog(5, f"Upgrading WipeBench stick on Disk {dnum}…")
         _run_win_build_ps1(args, env_extra=env_extra, log_cb=log, progress_cb=prog)
         elapsed = round(time.time() - t0, 1)
@@ -1454,6 +1481,8 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
 
         if bp_id:
             _stage_branding(mnt3, brand_profile=bp_id, log_cb=log)
+        if include_wifi:
+            _stage_stick_wifi(mnt3, include_wifi=True, log_cb=log)
 
         _write_lock(mnt3, "payload", mf, variant, drivers_mode, False, use_custom)
         prog(96, "Syncing and unmounting")
