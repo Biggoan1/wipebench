@@ -270,7 +270,20 @@ def detect_pack_vendor(folder_name, meta=None, drivers_root=None):
 def _extract_cab(cab_path, dest_dir):
     os.makedirs(dest_dir, exist_ok=True)
     if IS_WINDOWS:
-        subprocess.run(["expand.exe", cab_path, "-F:*", dest_dir], check=True, stdout=subprocess.DEVNULL)
+        # Windows expand.exe refuses to expand when source .cab resides inside dest_dir
+        tmp_out = tempfile.mkdtemp(prefix="wb-cab-", dir=os.path.dirname(os.path.abspath(dest_dir)))
+        try:
+            subprocess.run(["expand.exe", "-F:*", cab_path, tmp_out], check=True, stdout=subprocess.DEVNULL)
+            for name in os.listdir(tmp_out):
+                src = os.path.join(tmp_out, name)
+                dst = os.path.join(dest_dir, name)
+                if os.path.isdir(dst):
+                    shutil.rmtree(dst)
+                elif os.path.exists(dst):
+                    os.remove(dst)
+                shutil.move(src, dst)
+        finally:
+            shutil.rmtree(tmp_out, ignore_errors=True)
         return
     if shutil.which("cabextract"):
         # HP Authenticode-signed CABs emit a harmless "extra bytes at end of file" warning
