@@ -41,14 +41,17 @@ function Say([string]$Msg, [string]$Color = 'Gray') {
 }
 
 function Get-PsHostExe {
+    # Prefer machine-wide PowerShell 7 MSI (never per-user AppData/WindowsApps MSIX, which breaks across UAC profiles)
+    $sysPwsh = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+    if (Test-Path $sysPwsh) { return $sysPwsh }
     if ($PSVersionTable.PSEdition -eq 'Core') {
         $p = Get-Command pwsh.exe -ErrorAction SilentlyContinue
-        if ($p -and $p.Source) { return $p.Source }
+        if ($p -and $p.Source -and ($p.Source -notlike '*\AppData\*') -and ($p.Source -notlike '*\WindowsApps\*')) {
+            return $p.Source
+        }
     }
-    $ps = Get-Command powershell.exe -ErrorAction SilentlyContinue
-    if ($ps -and $ps.Source) { return $ps.Source }
-    $pw = Get-Command pwsh.exe -ErrorAction SilentlyContinue
-    if ($pw -and $pw.Source) { return $pw.Source }
+    $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path $winPs) { return $winPs }
     return 'powershell.exe'
 }
 
@@ -255,25 +258,72 @@ if ($pyInfo -and $pyInfo.Version -ge $minPy) {
 
 # 3. Optional WSL2 check (only needed for building custom Linux OS images locally)
 function Get-WslState {
-    $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
-    if (-not $wsl) { return [pscustomobject]@{ Installed = $false; HasDistro = $false; Version = ''; Distros = @() } }
     $distros = @()
-    try {
-        $raw = & wsl.exe -l -q 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            $distros = @($raw | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ -and $_ -notlike 'docker-desktop*' })
-        }
-    } catch { }
     $wslVer = ''
-    $installed = ($distros.Count -gt 0)
+    $installed = $false
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
-        $vraw = & wsl.exe --version 2>$null
-        if ($LASTEXITCODE -eq 0) {
+        # 1. Machine-wide filesystem & Uninstall registry check (works across UAC profiles and MSIX sandboxes)
+        $wslExe = $null
+        $pfWsl = Join-Path $env:ProgramFiles 'WSL\wsl.exe'
+        if (Test-Path $pfWsl) {
             $installed = $true
-            $first = @($vraw | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ }) | Select-Object -First 1
-            if ($first) { $wslVer = $first }
+            $wslExe = $pfWsl
+        } else {
+            $cmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
+            if ($cmd -and $cmd.Source) { $wslExe = $cmd.Source }
         }
-    } catch { }
+        try {
+            $uninst = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                                       'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+                      Where-Object { $_.DisplayName -like '*Windows Subsystem for Linux*' } | Select-Object -First 1
+            if ($uninst) {
+                $installed = $true
+                if ($uninst.DisplayVersion) { $wslVer = "WSL version: $($uninst.DisplayVersion)" }
+            }
+        } catch { }
+
+        # 2. Scan loaded HKEY_USERS Lxss hives (catches console user's WSL distros when elevated under another admin account)
+        try {
+            Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | ForEach-Object {
+                $lx = Join-Path $_.PSPath 'Software\Microsoft\Windows\CurrentVersion\Lxss'
+                if (Test-Path $lx) {
+                    Get-ChildItem $lx -ErrorAction SilentlyContinue | ForEach-Object {
+                        $dn = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DistributionName
+                        if ($dn -and $dn -notlike 'docker-desktop*' -and ($distros -notcontains $dn)) {
+                            $distros += $dn
+                            $installed = $true
+                        }
+                    }
+                }
+            }
+        } catch { }
+
+        # 3. Query wsl.exe directly (with Continue so native stderr never throws under Stop)
+        if ($wslExe) {
+            try {
+                $raw = & $wslExe -l -q 2>&1
+                if ($LASTEXITCODE -eq 0) {
+                    $found = @($raw | ForEach-Object { ("$_" -replace "`0", '').Trim() } | Where-Object { $_ -and $_ -notlike 'docker-desktop*' -and $_ -notmatch 'has no installed' })
+                    foreach ($d in $found) {
+                        if ($distros -notcontains $d) { $distros += $d }
+                    }
+                    if ($found.Count -gt 0) { $installed = $true }
+                }
+            } catch { }
+            try {
+                $vraw = & $wslExe --version 2>&1
+                if ($LASTEXITCODE -eq 0) {
+                    $installed = $true
+                    $first = @($vraw | ForEach-Object { ("$_" -replace "`0", '').Trim() } | Where-Object { $_ }) | Select-Object -First 1
+                    if ($first -and $first -match 'WSL') { $wslVer = $first }
+                }
+            } catch { }
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     return [pscustomobject]@{
         Installed = $installed
         HasDistro = ($distros.Count -gt 0)

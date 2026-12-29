@@ -34,14 +34,17 @@ function Say([string]$Msg, [string]$Color = 'Gray') {
 }
 
 function Get-PsHostExe {
+    # Prefer machine-wide PowerShell 7 MSI (never per-user AppData/WindowsApps MSIX, which breaks across UAC profiles)
+    $sysPwsh = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+    if (Test-Path $sysPwsh) { return $sysPwsh }
     if ($PSVersionTable.PSEdition -eq 'Core') {
         $p = Get-Command pwsh.exe -ErrorAction SilentlyContinue
-        if ($p -and $p.Source) { return $p.Source }
+        if ($p -and $p.Source -and ($p.Source -notlike '*\AppData\*') -and ($p.Source -notlike '*\WindowsApps\*')) {
+            return $p.Source
+        }
     }
-    $ps = Get-Command powershell.exe -ErrorAction SilentlyContinue
-    if ($ps -and $ps.Source) { return $ps.Source }
-    $pw = Get-Command pwsh.exe -ErrorAction SilentlyContinue
-    if ($pw -and $pw.Source) { return $pw.Source }
+    $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path $winPs) { return $winPs }
     return 'powershell.exe'
 }
 
@@ -94,8 +97,8 @@ if ($git -and (Test-Path (Join-Path $InstallDir ".git"))) {
     Push-Location $InstallDir
     try {
         & git.exe fetch origin $Branch
-        & git.exe checkout $Branch
-        & git.exe pull --ff-only origin $Branch
+        & git.exe checkout -f $Branch
+        & git.exe reset --hard "origin/$Branch"
     } finally {
         Pop-Location
     }
@@ -135,10 +138,7 @@ try {
         $desktop = [Environment]::GetFolderPath('Desktop')
     }
     $lnkPath = Join-Path $desktop "WipeBench Kiosk.lnk"
-    $shortcutPs = (Get-Command pwsh.exe -ErrorAction SilentlyContinue).Source
-    if (-not $shortcutPs) {
-        $shortcutPs = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-    }
+    $shortcutPs = Get-PsHostExe
     $wsh = New-Object -ComObject WScript.Shell
     $sc = $wsh.CreateShortcut($lnkPath)
     $sc.TargetPath = $shortcutPs
