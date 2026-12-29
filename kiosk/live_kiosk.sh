@@ -89,6 +89,11 @@ if [ -n "$USB_DISK" ]; then
       cp -f /mnt/wb-ntfs/Branding/* /etc/wipebench-kiosk/ 2>/dev/null || true
       log "Loaded organization branding from P3/Branding/"
     fi
+    # Auto-connect Wi-Fi if Boot Stick Wi-Fi config was staged on P3/Wifi/stick-wifi.json
+    if [ -f /mnt/wb-ntfs/Wifi/stick-wifi.json ]; then
+      log "Found P3/Wifi/stick-wifi.json — starting background Wi-Fi auto-connect..."
+      python3 /opt/wipebench-station/netmanager.py --apply-stick-wifi /mnt/wb-ntfs/Wifi/stick-wifi.json >>"$LOG" 2>&1 &
+    fi
     # Persist wipe logs & certificates right on the WipeBench USB stick when mounted RW
     if mkdir -p /mnt/wb-ntfs/Evidence/dockwipe/certificates 2>/dev/null; then
       if [ ! -L /var/lib/dockwipe ]; then

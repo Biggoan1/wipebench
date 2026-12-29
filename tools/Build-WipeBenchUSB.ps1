@@ -41,6 +41,7 @@ param(
     [string]$CustomPassphrase = "",
     [switch]$ApplyBrand,
     [string]$BrandDir = "",
+    [string]$WifiConfigFile = "",
     [string]$Variant = "",
     [switch]$AllowInternalDisk,
     [switch]$Force
@@ -226,6 +227,15 @@ function Stage-Branding {
         }
     }
     if ($copied -gt 0) { Say "  Organization branding ($copied file(s)) staged to $dstDir." Green }
+}
+
+function Stage-StickWifi {
+    param([string]$PayDriveLetter)
+    if (-not $WifiConfigFile -or -not (Test-Path $WifiConfigFile)) { return }
+    $dstDir = "${PayDriveLetter}:\Wifi"
+    New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+    Copy-Item -Path $WifiConfigFile -Destination (Join-Path $dstDir "stick-wifi.json") -Force
+    Say "  Boot Stick Wi-Fi config staged to $dstDir\stick-wifi.json." Green
 }
 
 function Write-StickManifest {
@@ -450,6 +460,7 @@ if ($UpgradeInPlace) {
         }
     }
     Stage-Branding -PayDriveLetter $payLetter
+    Stage-StickWifi -PayDriveLetter $payLetter
     Write-StickManifest -Root "${payLetter}:\" -Partition "payload"
     Say "`nUpgrade COMPLETE on Disk $DiskNumber (Evidence\ preserved)." Green
     return
@@ -535,6 +546,7 @@ if (-not $SkipPayload -and (Test-Path $payDir)) {
         }
     }
     Stage-Branding -PayDriveLetter $payLetter
+    Stage-StickWifi -PayDriveLetter $payLetter
 } elseif ($SkipPayload) {
     Say "  -SkipPayload: skipping payload." Yellow
 }

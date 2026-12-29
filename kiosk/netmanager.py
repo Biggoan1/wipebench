@@ -421,3 +421,268 @@ def open_captive_portal(url=""):
 
     subprocess.Popen(run_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return {"ok": True, "portal_url": portal_url, "mode": mode}
+
+
+# --- BOOT STICK WI-FI CONFIG + HOST (WINDOWS / LINUX) WI-FI PROFILE IMPORT ---
+
+def stick_wifi_path():
+    """Return host-side path to stick-wifi.json (never in git, never in linux-part.img)."""
+    if IS_WINDOWS:
+        default_dir = os.path.join(os.environ.get("WIPEBENCH_IMAGES", r"C:\WipeBenchImages"), "branding")
+    else:
+        default_dir = "/etc/wipebench-kiosk"
+    bdir = os.environ.get("WIPEBENCH_BRAND_DIR", default_dir)
+    return os.path.join(bdir, "stick-wifi.json")
+
+
+def load_stick_wifi(mask_psk=True):
+    """Load saved Boot Stick Wi-Fi networks."""
+    p = stick_wifi_path()
+    nets = []
+    if os.path.isfile(p):
+        try:
+            raw = json.loads(open(p, "r", encoding="utf-8").read())
+            for item in (raw.get("networks") or []):
+                ssid = str(item.get("ssid") or "").strip()
+                if not ssid:
+                    continue
+                psk = str(item.get("psk") or "")
+                sec = str(item.get("security") or ("wpa2" if psk else "open")).strip().lower()
+                entry = {"ssid": ssid, "security": sec, "has_psk": bool(psk)}
+                if not mask_psk:
+                    entry["psk"] = psk
+                nets.append(entry)
+        except Exception:
+            pass
+    return {"networks": nets, "count": len(nets), "path": p}
+
+
+def _write_stick_wifi(nets):
+    p = stick_wifi_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    clean = []
+    seen = set()
+    for item in nets:
+        ssid = str(item.get("ssid") or "").strip()
+        if not ssid or ssid.lower() in seen:
+            continue
+        seen.add(ssid.lower())
+        psk = str(item.get("psk") or "")
+        sec = str(item.get("security") or ("wpa2" if psk else "open")).strip().lower()
+        clean.append({"ssid": ssid, "psk": psk, "security": sec})
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"networks": clean}, f, indent=2)
+    if not IS_WINDOWS:
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+    return load_stick_wifi(mask_psk=True)
+
+
+def add_stick_wifi(ssid, psk="", security=""):
+    ssid = (ssid or "").strip()
+    if not ssid:
+        raise RuntimeError("SSID is required.")
+    psk = str(psk or "")
+    sec = (security or ("wpa2" if psk else "open")).strip().lower()
+    cur = load_stick_wifi(mask_psk=False)["networks"]
+    updated = False
+    for n in cur:
+        if n["ssid"].lower() == ssid.lower():
+            n["ssid"] = ssid
+            n["psk"] = psk
+            n["security"] = sec
+            updated = True
+            break
+    if not updated:
+        cur.append({"ssid": ssid, "psk": psk, "security": sec})
+    return _write_stick_wifi(cur)
+
+
+def delete_stick_wifi(ssid):
+    target = (ssid or "").strip().lower()
+    cur = load_stick_wifi(mask_psk=False)["networks"]
+    cur = [n for n in cur if n["ssid"].lower() != target]
+    return _write_stick_wifi(cur)
+
+
+def list_host_wifi_profiles():
+    """List saved Wi-Fi profile names on the host OS (Windows netsh or Linux netplan)."""
+    profiles = []
+    if IS_WINDOWS:
+        try:
+            r = subprocess.run(
+                ["netsh", "wlan", "show", "profiles"],
+                capture_output=True, text=True, errors="replace", timeout=10,
+            )
+            seen = set()
+            for ln in (r.stdout or "").splitlines():
+                m = re.match(r"^\s*(?:All User Profile|Current User Profile)\s*:\s*(.+?)\s*$", ln)
+                if m:
+                    name = m.group(1).strip()
+                    if name and name.lower() not in seen:
+                        seen.add(name.lower())
+                        profiles.append({"ssid": name, "source": "Windows"})
+        except Exception:
+            pass
+        return {"platform": "windows", "profiles": profiles}
+
+    # Linux: read saved SSIDs from netplan
+    np = _read_netplan()
+    seen = set()
+    for _, wcfg in (np.get("network", {}).get("wifis") or {}).items():
+        for ssid in (wcfg.get("access-points") or {}).keys():
+            if ssid and ssid.lower() not in seen:
+                seen.add(ssid.lower())
+                profiles.append({"ssid": ssid, "source": "Linux Netplan"})
+    return {"platform": "linux", "profiles": profiles}
+
+
+def get_host_wifi_profile(ssid):
+    """Read SSID + passphrase for a single saved host Wi-Fi profile (Windows netsh key=clear or Linux netplan)."""
+    ssid = (ssid or "").strip()
+    if not ssid:
+        raise RuntimeError("SSID is required.")
+    if IS_WINDOWS:
+        r = subprocess.run(
+            ["netsh", "wlan", "show", "profile", f"name={ssid}", "key=clear"],
+            capture_output=True, text=True, errors="replace", timeout=10,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"Could not read Windows Wi-Fi profile '{ssid}'.")
+        out = r.stdout or ""
+        auth_raw = ""
+        m_auth = re.search(r"^\s*Authentication\s*:\s*(.+?)\s*$", out, re.M)
+        if m_auth:
+            auth_raw = m_auth.group(1).strip().lower()
+        if "enterprise" in auth_raw or "802.1x" in auth_raw:
+            raise RuntimeError(f"WPA-Enterprise / 802.1X profile '{ssid}' is not supported on boot sticks.")
+        auth = "wpa2"
+        if "open" in auth_raw:
+            auth = "open"
+        elif "wpa3" in auth_raw:
+            auth = "wpa3"
+        psk = ""
+        m_key = re.search(r"^\s*Key Content\s*:\s*(.+?)\s*$", out, re.M)
+        if m_key:
+            psk = m_key.group(1).strip()
+        if not psk and auth != "open":
+            if re.search(r"^\s*Security key\s*:\s*Present", out, re.M | re.I):
+                raise RuntimeError(f"Cannot read Wi-Fi passphrase for '{ssid}' (run as Administrator or add manually).")
+            auth = "open"
+        return {"ssid": ssid, "psk": psk, "security": auth}
+
+    np = _read_netplan()
+    for _, wcfg in (np.get("network", {}).get("wifis") or {}).items():
+        aps = wcfg.get("access-points") or {}
+        if ssid in aps:
+            cfg = aps[ssid] or {}
+            psk = str(cfg.get("password") or "")
+            return {"ssid": ssid, "psk": psk, "security": "wpa2" if psk else "open"}
+    raise RuntimeError(f"Saved Linux Wi-Fi profile '{ssid}' not found.")
+
+
+def import_host_wifi_profiles(ssids):
+    """Import one or more saved host Wi-Fi profiles (SSID + key) into stick-wifi.json."""
+    names = [str(s).strip() for s in (ssids or []) if str(s).strip()]
+    if not names:
+        raise RuntimeError("Select at least one Wi-Fi profile to import.")
+    cur = load_stick_wifi(mask_psk=False)["networks"]
+    by_lower = {n["ssid"].lower(): n for n in cur}
+    imported = []
+    errors = []
+    for name in names:
+        try:
+            prof = get_host_wifi_profile(name)
+            by_lower[prof["ssid"].lower()] = prof
+            imported.append(prof["ssid"])
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+    res = _write_stick_wifi(list(by_lower.values()))
+    res["imported"] = imported
+    res["errors"] = errors
+    return res
+
+
+def apply_stick_wifi(json_path):
+    """On Live USB boot, connect to the first matching/available SSID from P3/Wifi/stick-wifi.json."""
+    if IS_WINDOWS or not json_path or not os.path.isfile(json_path):
+        return False
+    try:
+        data = json.loads(open(json_path, "r", encoding="utf-8").read())
+        nets = [n for n in (data.get("networks") or []) if (n.get("ssid") or "").strip()]
+    except Exception:
+        return False
+    if not nets:
+        return False
+    wif = _wifi_iface()
+    if not wif:
+        print("stick-wifi: no Wi-Fi interface found; skipping.", flush=True)
+        return False
+
+    # Prefer visible SSIDs from a quick scan, then fall back to configured order
+    visible = set()
+    try:
+        for row in scan_wifi():
+            if row.get("ssid"):
+                visible.add(row["ssid"])
+    except Exception:
+        pass
+    ordered = [n for n in nets if n["ssid"] in visible] + [n for n in nets if n["ssid"] not in visible]
+    for n in ordered:
+        ssid = n["ssid"].strip()
+        psk = str(n.get("psk") or "")
+        try:
+            print(f"stick-wifi: attempting auto-connect to '{ssid}' on {wif}...", flush=True)
+            res = connect_wifi(ssid, psk)
+            if res.get("connected"):
+                print(f"stick-wifi: connected to '{ssid}' OK.", flush=True)
+                return True
+        except Exception as e:
+            print(f"stick-wifi: '{ssid}' failed: {e}", flush=True)
+    return False
+
+
+def write_stick_wifi_netplan(json_path, target_netplan_path):
+    """Write stick-wifi.json networks into a freshly installed Kiosk's netplan YAML (mode 0600)."""
+    if not json_path or not os.path.isfile(json_path) or yaml is None:
+        return False
+    data = json.loads(open(json_path, "r", encoding="utf-8").read())
+    nets = [n for n in (data.get("networks") or []) if (n.get("ssid") or "").strip()]
+    if not nets:
+        return False
+    aps = {}
+    for n in nets:
+        ssid = n["ssid"].strip()
+        psk = str(n.get("psk") or "")
+        aps[ssid] = {"password": psk} if psk else {}
+    doc = {
+        "network": {
+            "version": 2,
+            "renderer": "networkd",
+            "ethernets": {
+                "all-eth": {"match": {"name": "en*"}, "dhcp4": True, "optional": True},
+            },
+            "wifis": {
+                "all-wifi": {
+                    "match": {"name": "wl*"},
+                    "dhcp4": True,
+                    "optional": True,
+                    "access-points": aps,
+                }
+            },
+        }
+    }
+    os.makedirs(os.path.dirname(target_netplan_path), exist_ok=True)
+    with open(target_netplan_path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(doc, f, sort_keys=False)
+    os.chmod(target_netplan_path, 0o600)
+    return True
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    if len(_sys.argv) >= 3 and _sys.argv[1] == "--apply-stick-wifi":
+        apply_stick_wifi(_sys.argv[2])
+    elif len(_sys.argv) >= 4 and _sys.argv[1] == "--write-netplan":
+        write_stick_wifi_netplan(_sys.argv[2], _sys.argv[3])

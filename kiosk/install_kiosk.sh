@@ -11,7 +11,7 @@ done
 clear || true
 
 echo "======================================================================"
-echo "   WIPEBENCH KIOSK INSTALLER (v3.4.2 · 2026.12.29.19)"
+echo "   WIPEBENCH KIOSK INSTALLER (v3.5.0 · 2026.12.29.20)"
 echo "======================================================================"
 echo ""
 
@@ -301,6 +301,9 @@ if [ -d /mnt/wb-ntfs/Branding ] && { [ -f /mnt/wb-ntfs/Branding/brand.json ] || 
   cp -f /mnt/wb-ntfs/Branding/* /target/etc/wipebench-kiosk/ 2>/dev/null || true
 else
   rm -rf /target/etc/wipebench-kiosk
+fi
+if [ -f /mnt/wb-ntfs/Wifi/stick-wifi.json ]; then
+  python3 /opt/wipebench-station/netmanager.py --write-netplan /mnt/wb-ntfs/Wifi/stick-wifi.json /target/etc/netplan/60-wipebench-net.yaml 2>/dev/null || true
 fi
 
 echo "  - Capturing Linux WipeBench partition ($USB_P2 -> linux-part.img, 8 GiB)..."
