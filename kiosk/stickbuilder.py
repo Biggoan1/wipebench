@@ -1513,22 +1513,85 @@ def upgrade_stick(dev, variant="standard", drivers_mode="full", include_wim=Fals
     return {"dev": dev, "variant": variant, "drivers_mode": drivers_mode, "elapsed_s": elapsed}
 
 
-def wsl_available():
-    """Return True if WSL2 is installed with at least one usable Linux distro (Windows only)."""
+def _decode_wsl_bytes(b):
+    if not b:
+        return ""
+    if b"\x00" in b:
+        return b.decode("utf-16-le", errors="ignore").replace("\x00", "").strip()
+    return b.decode("utf-8", errors="ignore").strip()
+
+
+def wsl_status():
+    """Inspect Windows WSL2 state, BIOS virtualization readiness, and pending servicing reboot."""
     if not IS_WINDOWS:
-        return False
-    wsl = shutil.which("wsl.exe") or shutil.which("wsl")
-    if not wsl:
-        return False
+        return {"available": False, "installed": False, "virt_disabled": False, "reboot_pending": False, "note": ""}
+
+    wsl = r"C:\Program Files\WSL\wsl.exe" if os.path.isfile(r"C:\Program Files\WSL\wsl.exe") else (shutil.which("wsl.exe") or shutil.which("wsl"))
+    installed = os.path.isfile(r"C:\Program Files\WSL\wsl.exe")
+    virt_disabled = False
+    reboot_pending = False
+    distros = []
+
     try:
-        r = subprocess.run([wsl, "-l", "-q"], capture_output=True, timeout=6)
-        txt = (r.stdout or b"").decode("utf-16-le", errors="ignore").replace("\x00", "").strip()
-        if not txt:
-            txt = (r.stdout or b"").decode("utf-8", errors="ignore").strip()
-        distros = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().lower().startswith("docker-desktop")]
-        return r.returncode == 0 and len(distros) > 0
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"):
+                reboot_pending = True
+        except OSError:
+            pass
     except Exception:
-        return False
+        pass
+
+    if wsl:
+        try:
+            r = subprocess.run([wsl, "-l", "-q"], capture_output=True, timeout=6)
+            txt = _decode_wsl_bytes(r.stdout)
+            if r.returncode == 0 and txt:
+                distros = [
+                    ln.strip() for ln in txt.splitlines()
+                    if ln.strip() and not ln.strip().lower().startswith("docker-desktop") and "has no installed" not in ln.lower()
+                ]
+                if distros:
+                    installed = True
+        except Exception:
+            pass
+        try:
+            rv = subprocess.run([wsl, "--version"], capture_output=True, timeout=6)
+            if rv.returncode == 0:
+                installed = True
+        except Exception:
+            pass
+        try:
+            rs = subprocess.run([wsl, "--status"], capture_output=True, timeout=6)
+            stxt = (_decode_wsl_bytes(rs.stdout) + "\n" + _decode_wsl_bytes(rs.stderr)).lower()
+            if "virtualization is not enabled" in stxt or "enablevirtualization" in stxt:
+                virt_disabled = True
+        except Exception:
+            pass
+
+    available = installed and (len(distros) > 0) and (not virt_disabled)
+    note = ""
+    if installed and virt_disabled:
+        note = "WSL2 installed, but BIOS virtualization (AMD SVM Mode / Intel VT-x) is disabled — enable in UEFI/BIOS and reboot for local builds (prebuilt GitHub Releases still work without WSL2)."
+        if reboot_pending:
+            note += " A Windows reboot is also pending."
+    elif installed and not distros:
+        if reboot_pending:
+            note = "WSL2 installed (Windows reboot pending). Reboot and run 'wsl --install -d Debian' for local builds, or use Download Latest from GitHub Releases."
+        else:
+            note = "WSL2 installed with no Linux distro in this admin profile — run 'wsl --install -d Debian' for local builds, or use Download Latest from GitHub Releases."
+    return {
+        "available": available,
+        "installed": installed,
+        "virt_disabled": virt_disabled,
+        "reboot_pending": reboot_pending,
+        "note": note,
+    }
+
+
+def wsl_available():
+    """Return True if WSL2 is installed, BIOS virtualization is enabled, and a usable Linux distro exists."""
+    return bool(wsl_status()["available"])
 
 
 def _sha256_file(path):
@@ -1575,6 +1638,7 @@ def linux_image_status(check_remote=False):
             mf = json.loads(open(mf_path, "r", encoding="utf-8-sig").read())
         except Exception:
             pass
+    ws = wsl_status() if IS_WINDOWS else {"available": False, "installed": False, "virt_disabled": False, "reboot_pending": False, "note": ""}
     out = {
         "image_root": IMAGE_ROOT,
         "has_linux_img": os.path.isfile(img_path),
@@ -1584,7 +1648,11 @@ def linux_image_status(check_remote=False):
         "linux_sha256": (mf.get("linux_sha256") or "")[:16],
         "amended_utc": mf.get("amended_utc") or mf.get("captured_utc") or "",
         "is_windows": IS_WINDOWS,
-        "wsl_available": wsl_available() if IS_WINDOWS else False,
+        "wsl_available": ws["available"],
+        "wsl_installed": ws["installed"],
+        "wsl_virt_disabled": ws["virt_disabled"],
+        "wsl_reboot_pending": ws["reboot_pending"],
+        "wsl_note": ws["note"],
         "remote": None,
     }
     if check_remote:
@@ -1745,7 +1813,14 @@ def build_linux_wsl(log_cb=None, progress_cb=None):
 
     os.makedirs(IMAGE_ROOT, exist_ok=True)
     if IS_WINDOWS:
-        if not wsl_available():
+        ws = wsl_status()
+        if ws["virt_disabled"]:
+            raise RuntimeError("WSL2 is installed, but BIOS hardware virtualization (AMD SVM Mode / Intel VT-x) is disabled. Enable virtualization in UEFI/BIOS and reboot — or click Download Latest to fetch the prebuilt Linux image from GitHub Releases without WSL2.")
+        if not ws["available"]:
+            if ws["installed"] and ws["reboot_pending"]:
+                raise RuntimeError("WSL2 is installed, but a Windows reboot is pending. Reboot Windows and run 'wsl --install -d Debian', or click Download Latest from GitHub Releases.")
+            if ws["installed"]:
+                raise RuntimeError("WSL2 is installed, but no Linux distro is registered in this admin profile. Run 'wsl --install -d Debian', or click Download Latest from GitHub Releases.")
             raise RuntimeError("WSL2 with a Linux distro is not installed. Run Start-WipeBenchKiosk.ps1 to install WSL2, or use Download Latest from GitHub Release instead.")
         def _to_wsl(p):
             ap = os.path.abspath(p).replace("\\", "/")

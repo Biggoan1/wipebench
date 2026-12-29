@@ -67,12 +67,15 @@ Works in both **Windows PowerShell 5.1 (`powershell.exe`)** and **PowerShell 7+ 
    irm https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.ps1 | iex
    ```
    *(Or if you already cloned the repo locally, run `.\Start-WipeBenchKiosk.ps1`.)*
-2. In the Kiosk UI (**Tab 2: Build Stick**):
-   - Click **Download Latest** in **Linux OS Image** (fetches verified `linux-part.img` + `efi/` from GitHub Releases — or click **Build via WSL2** to build locally).
+2. In the Kiosk UI (**Tab 1: Build Stick**):
+   - Click **Download Latest** in **Linux OS Image** (fetches verified `linux-part.img` + `efi/` from GitHub Releases — works without WSL2; or click **Build via WSL2** to build locally).
    - Click **Download Latest** in **Windows 11 Image** (fetches official Microsoft Business ESD and exports `install.wim`).
-4. (Optional) In **Tab 3: Drivers**, search & download Dell, HP, Lenovo, Microsoft Surface, or Panasonic packs, or import custom vendors, then click **Rebuild .generic**.
-5. (Optional) In **Tab 5: Logs & Kiosk**, configure **Organization Branding** and **Wipe Method Policy**.
-6. Plug in a USB SSD/NVMe (≥ 20 GB; ≥ 256 GB recommended for full drivers), select it on **Tab 2**, and click **BUILD NEW STICK**.
+   - *(Optional)* Click **Boot Stick Wi-Fi** to configure Wi-Fi for booted sticks (supports 1-click import of saved Windows Wi-Fi profiles).
+3. (Optional) In **Tab 2: Drivers**, search & download Dell, HP, Lenovo, Microsoft Surface, or Panasonic packs, or import custom vendors, then click **Rebuild .generic**.
+4. (Optional) In **Tab 3: Logs & Kiosk**, configure **Organization Branding** and **Wipe Method Policy**.
+5. Plug in a USB SSD/NVMe (≥ 20 GB; ≥ 256 GB recommended for full drivers), select it on **Tab 1**, and click **BUILD NEW STICK**.
+
+> **WSL2 Note (Optional — Local Linux Image Builds Only):** You do **not** need WSL2 to build or upgrade USB sticks on Windows (use **Download Latest** from GitHub Releases). If you want to build custom Linux OS images locally via **Build via WSL2** and see *"virtualization is not enabled"* or **WSL2 Needs BIOS Virt**, reboot into UEFI/BIOS and enable **AMD SVM Mode** (AMD) or **Intel VT-x** (Intel), then install a distro (`wsl --install -d Debian`). Reboot if Windows also has a pending servicing reboot after enabling WSL2.
 
 ---
 

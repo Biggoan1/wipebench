@@ -2338,11 +2338,28 @@ async function loadLinuxStatus(checkRemote){
       : `<span class="badge amber">EFI missing</span>`;
     const verTxt = s.version ? `<b>v${esc(s.version)}</b>` : '<b>Local image</b>';
     const shaTxt = s.linux_sha256 ? ` · SHA ${esc(s.linux_sha256)}…` : '';
-    el.innerHTML = `<div class="row">${verTxt} ${imgBadge} ${efiBadge}<span style="font-size:12px;color:var(--muted)">${shaTxt}</span></div>`;
+    const wslWarn = (s.is_windows && s.wsl_note)
+      ? `<div style="margin-top:6px"><span class="badge amber" style="white-space:normal;text-align:left;line-height:1.35">${esc(s.wsl_note)}</span></div>`
+      : '';
+    el.innerHTML = `<div class="row">${verTxt} ${imgBadge} ${efiBadge}<span style="font-size:12px;color:var(--muted)">${shaTxt}</span></div>${wslWarn}`;
     if(btnWsl){
       if(s.is_windows){
-        btnWsl.textContent = s.wsl_available ? 'Build via WSL2' : 'WSL2 Not Installed';
-        btnWsl.title = s.wsl_available ? 'Build a fresh clean Debian 13 WipeBench image locally inside WSL2' : 'Run Start-WipeBenchKiosk.ps1 to install WSL2, or use Download Latest';
+        if (s.wsl_available) {
+          btnWsl.textContent = 'Build via WSL2';
+          btnWsl.title = 'Build a fresh clean Debian 13 WipeBench image locally inside WSL2';
+        } else if (s.wsl_virt_disabled) {
+          btnWsl.textContent = 'WSL2 Needs BIOS Virt';
+          btnWsl.title = 'Enable AMD SVM Mode or Intel VT-x in UEFI/BIOS and reboot, or use Download Latest';
+        } else if (s.wsl_installed && s.wsl_reboot_pending) {
+          btnWsl.textContent = 'WSL2 Needs Reboot';
+          btnWsl.title = 'Reboot Windows to finish WSL2 setup, or use Download Latest';
+        } else if (s.wsl_installed) {
+          btnWsl.textContent = 'WSL2 Needs Distro';
+          btnWsl.title = 'Run wsl --install -d Debian for local builds, or use Download Latest';
+        } else {
+          btnWsl.textContent = 'WSL2 Not Installed';
+          btnWsl.title = 'Run Start-WipeBenchKiosk.ps1 to install WSL2, or use Download Latest';
+        }
       } else {
         btnWsl.textContent = 'Build Locally';
       }

@@ -301,6 +301,7 @@ function Get-WslState {
         } catch { }
 
         # 3. Query wsl.exe directly (with Continue so native stderr never throws under Stop)
+        $virtDisabled = $false
         if ($wslExe) {
             try {
                 $raw = & $wslExe -l -q 2>&1
@@ -320,25 +321,54 @@ function Get-WslState {
                     if ($first -and $first -match 'WSL') { $wslVer = $first }
                 }
             } catch { }
+            try {
+                $sraw = (& $wslExe --status 2>&1 | Out-String) -replace "`0", ''
+                if ($sraw -match 'virtualization is not enabled|enablevirtualization') {
+                    $virtDisabled = $true
+                }
+            } catch { }
         }
+
+        # 4. Check firmware virtualization (AMD SVM / Intel VT-x) and pending Windows servicing reboot
+        if (-not $virtDisabled) {
+            try {
+                $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+                $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($cs -and (-not $cs.HypervisorPresent) -and $cpu -and ($cpu.VirtualizationFirmwareEnabled -eq $false)) {
+                    $virtDisabled = $true
+                }
+            } catch { }
+        }
+        $rebootPending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
     } finally {
         $ErrorActionPreference = $prevEap
     }
     return [pscustomobject]@{
-        Installed = $installed
-        HasDistro = ($distros.Count -gt 0)
-        Version   = $wslVer
-        Distros   = $distros
+        Installed     = $installed
+        HasDistro     = ($distros.Count -gt 0)
+        Version       = $wslVer
+        Distros       = $distros
+        VirtEnabled   = (-not $virtDisabled)
+        RebootPending = $rebootPending
     }
 }
 
 if (-not $SkipWSLCheck) {
     $wslState = Get-WslState
-    if ($wslState.HasDistro) {
+    if ($wslState.Installed -and (-not $wslState.VirtEnabled)) {
+        $vNote = if ($wslState.Version) { " ($($wslState.Version))" } else { '' }
+        Say "[WARN] WSL2 detected$vNote, but BIOS hardware virtualization (AMD SVM Mode / Intel VT-x) is DISABLED." Yellow
+        Say "       Enable SVM Mode or Intel VT-x in UEFI/BIOS and reboot to use local WSL2 image builds." Yellow
+        if ($wslState.RebootPending) {
+            Say "       Note: A Windows servicing reboot is also pending on this machine." Yellow
+        }
+        Say "       (Optional: you can still build sticks without WSL2 using prebuilt GitHub Releases in the Kiosk UI.)" Gray
+    } elseif ($wslState.HasDistro) {
         Say "[OK] WSL2 ready ($($wslState.Distros -join ', ')) - local Linux image builds enabled." Green
     } elseif ($wslState.Installed) {
         $vNote = if ($wslState.Version) { " ($($wslState.Version))" } else { '' }
-        Say "[OK] WSL2 detected$vNote. (Using prebuilt GitHub Releases on Tab 2; run with -InstallWSL if this admin profile also needs a Debian distro.)" Green
+        $rNote = if ($wslState.RebootPending) { ' A Windows reboot is pending.' } else { '' }
+        Say "[OK] WSL2 detected$vNote.$rNote (Using prebuilt GitHub Releases; run 'wsl --install -d Debian' if you also want local Linux image builds.)" Green
     } else {
         if ($InstallWSL) {
             Say "Installing WSL2 (Debian)..." Cyan
