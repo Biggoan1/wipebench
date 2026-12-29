@@ -2323,10 +2323,12 @@ async function downloadMsWim(){
   } catch(e){ alert(e.message); }
 }
 
-async function loadLinuxStatus(checkRemote){
+let _lastLinuxRemoteTag = '';
+async function loadLinuxStatus(checkRemote, justFinished){
   const el = document.getElementById('linux-info');
   const relEl = document.getElementById('linux-rel');
   const btnWsl = document.getElementById('btn-build-wsl');
+  const btnDl = document.getElementById('btn-dl-linux');
   if(!el) return;
   try {
     const s = await api('/api/linux/status' + (checkRemote ? '?remote=1' : ''));
@@ -2364,14 +2366,30 @@ async function loadLinuxStatus(checkRemote){
         btnWsl.textContent = 'Build Locally';
       }
     }
+    const localVer = String(s.version || '').replace(/^v/i, '').trim();
     if(checkRemote && relEl){
       if(s.remote && s.remote.tag){
+        _lastLinuxRemoteTag = String(s.remote.tag).replace(/^v/i, '').trim();
         const a = (s.remote.assets||{})['linux-part.img.tar.zst'] || (s.remote.assets||{})['linux-part.img.zst'] || {};
-        relEl.innerHTML = `<span class="badge teal">GitHub Latest: ${esc(s.remote.tag)} (${esc(s.remote.published_at)})${a.size_mb ? ' · ' + a.size_mb + ' MB compressed' : ''}</span>`;
+        if (s.has_linux_img && s.has_efi && localVer && localVer === _lastLinuxRemoteTag) {
+          relEl.innerHTML = `<span class="badge green">Up to date with GitHub Latest (${esc(s.remote.tag)}) ✓</span>`;
+          if (btnDl) btnDl.textContent = 'Re-download';
+        } else {
+          relEl.innerHTML = `<span class="badge amber">Update available: GitHub ${esc(s.remote.tag)} (${esc(s.remote.published_at)})${a.size_mb ? ' · ' + a.size_mb + ' MB compressed' : ''}</span>`;
+          if (btnDl) btnDl.textContent = 'Download Latest';
+        }
       } else if(s.remote_error){
         relEl.innerHTML = `<span class="badge amber">GitHub check: ${esc(s.remote_error)}</span>`;
       } else {
         relEl.innerHTML = '<span class="badge amber">No GitHub release published yet.</span>';
+      }
+    } else if (relEl && s.has_linux_img && s.has_efi) {
+      if (justFinished) {
+        relEl.innerHTML = `<span class="badge green">Downloaded &amp; ready (${localVer ? 'v' + esc(localVer) : 'latest'}) ✓</span>`;
+        if (btnDl) btnDl.textContent = 'Re-download';
+      } else if (_lastLinuxRemoteTag && localVer === _lastLinuxRemoteTag) {
+        relEl.innerHTML = `<span class="badge green">Up to date with GitHub Latest (v${esc(_lastLinuxRemoteTag)}) ✓</span>`;
+        if (btnDl) btnDl.textContent = 'Re-download';
       }
     }
   } catch(e){ el.textContent = e.message; }
@@ -3055,7 +3073,8 @@ async function pollJob(){
       } else if ((j.kind === 'wim' || j.kind === 'wim_update') && typeof loadWimInfo === 'function') {
         loadWimInfo();
       } else if ((j.kind === 'linux_dl' || j.kind === 'linux_build') && typeof loadLinuxStatus === 'function') {
-        loadLinuxStatus(false);
+        loadLinuxStatus(false, j.status === 'done');
+        loadDisks();
         loadSys();
       } else if ((j.kind === 'generic' || j.kind === 'drivers' || j.kind === 'driver_dl' || j.kind === 'driver_batch' || j.kind === 'driver_import') && typeof loadDrivers === 'function') {
         loadDrivers(true);
