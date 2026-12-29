@@ -210,16 +210,23 @@ function Stage-PureGrubEfi {
 
 function Stage-Branding {
     param([string]$PayDriveLetter)
-    if (-not $ApplyBrand) { return }
+    $dstDir = "${PayDriveLetter}:\Branding"
+    if (-not $ApplyBrand) {
+        if (Test-Path $dstDir) {
+            Remove-Item -Path $dstDir -Recurse -Force -ErrorAction SilentlyContinue
+            Say "  Removed existing organization branding (stick is now generic)." Yellow
+        }
+        return
+    }
     $srcDir = if ($BrandDir) { $BrandDir } elseif ($env:WIPEBENCH_BRAND_DIR) { $env:WIPEBENCH_BRAND_DIR } else { Join-Path $ImageRoot "branding" }
     if (-not (Test-Path $srcDir)) {
         Say "  -ApplyBrand specified but $srcDir does not exist - skipping." Yellow
         return
     }
-    $dstDir = "${PayDriveLetter}:\Branding"
+    if (Test-Path $dstDir) { Remove-Item -Path $dstDir -Recurse -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
     $copied = 0
-    foreach ($fn in @('brand.json', 'logo.png', 'logo.meta.json')) {
+    foreach ($fn in @('brand.json', 'logo.png', 'logo.mime', 'logo.meta.json')) {
         $sp = Join-Path $srcDir $fn
         if (Test-Path $sp) {
             Copy-Item -Path $sp -Destination (Join-Path $dstDir $fn) -Force
@@ -231,11 +238,21 @@ function Stage-Branding {
 
 function Stage-StickWifi {
     param([string]$PayDriveLetter)
-    if (-not $WifiConfigFile -or -not (Test-Path $WifiConfigFile)) { return }
     $dstDir = "${PayDriveLetter}:\Wifi"
+    $dstFile = Join-Path $dstDir "stick-wifi.json"
+    if (-not $WifiConfigFile -or -not (Test-Path $WifiConfigFile)) {
+        if (Test-Path $dstFile) {
+            Remove-Item -Path $dstFile -Force -ErrorAction SilentlyContinue
+            if ((Test-Path $dstDir) -and (@(Get-ChildItem -Path $dstDir -Force -ErrorAction SilentlyContinue).Count -eq 0)) {
+                Remove-Item -Path $dstDir -Force -ErrorAction SilentlyContinue
+            }
+            Say "  Removed Boot Stick Wi-Fi profile from stick." Yellow
+        }
+        return
+    }
     New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
-    Copy-Item -Path $WifiConfigFile -Destination (Join-Path $dstDir "stick-wifi.json") -Force
-    Say "  Boot Stick Wi-Fi config staged to $dstDir\stick-wifi.json." Green
+    Copy-Item -Path $WifiConfigFile -Destination $dstFile -Force
+    Say "  Boot Stick Wi-Fi config staged to $dstFile." Green
 }
 
 function Write-StickManifest {
