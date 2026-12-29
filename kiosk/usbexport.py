@@ -7,12 +7,35 @@ import dockwipe as dw
 import jmnvme as jm
 import stickbuilder as sb
 
-CERT_DIR = "/var/lib/dockwipe/certificates"
-ALLOWED_FS = {"vfat", "exfat", "ntfs", "ext4", "ext3"}
+IS_WINDOWS = (os.name == "nt")
+CERT_DIR = dw.CERT_DIR
+ALLOWED_FS = {"vfat", "exfat", "ntfs", "ext4", "ext3", "fat32"}
 
 
 def list_usb_targets():
-    """Return mountable partitions on non-boot, non-dock USB drives."""
+    """Return mountable partitions on non-boot, non-dock USB drives (Linux & Windows)."""
+    if IS_WINDOWS:
+        ps = (
+            "$out = @(); "
+            "foreach ($d in (Get-Disk | Where-Object { $_.BusType -eq 'USB' -and -not $_.IsBoot -and -not $_.IsSystem })) { "
+            "  foreach ($p in (Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter })) { "
+            "    $v = Get-Volume -DriveLetter $p.DriveLetter -ErrorAction SilentlyContinue; "
+            "    $out += [pscustomobject]@{ path=($p.DriveLetter + ':\\'); disk=('\\\\.\\PhysicalDrive' + $d.Number); "
+            "      model=$d.FriendlyName; label=$(if($v.FileSystemLabel){$v.FileSystemLabel}else{'(unlabeled)'}); "
+            "      fstype=$(if($v.FileSystem){$v.FileSystem.ToLower()}else{'ntfs'}); "
+            "      size_gb=[math]::Round($p.Size/1GB,1); mountpoint=($p.DriveLetter + ':\\') } "
+            "  } "
+            "}; ConvertTo-Json -InputObject @($out) -Compress"
+        )
+        try:
+            raw = subprocess.check_output(
+                ["powershell.exe", "-NoProfile", "-Command", ps],
+                text=True, stderr=subprocess.DEVNULL, timeout=15,
+            ).strip()
+            data = json.loads(raw) if raw else []
+            return data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        except Exception:
+            return []
     protected = sb._boot_disks()
     out = subprocess.check_output(
         ["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,TRAN,MODEL,VENDOR,TYPE,FSTYPE,LABEL,MOUNTPOINT"],
@@ -112,7 +135,8 @@ def export_logs(part_dev):
             f.write(summary)
         files_copied += 1
 
-        subprocess.run(["sync"], check=False)
+        if not IS_WINDOWS:
+            subprocess.run(["sync"], check=False)
         return {
             "part": part_dev,
             "label": t["label"],
@@ -122,6 +146,6 @@ def export_logs(part_dev):
             "safe_to_remove": True,
         }
     finally:
-        if mounted_by_us:
+        if mounted_by_us and not IS_WINDOWS:
             subprocess.run(["umount", mnt], check=False)
             shutil.rmtree(mnt, ignore_errors=True)

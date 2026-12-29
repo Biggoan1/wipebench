@@ -11,8 +11,8 @@
 !kiosk/grub.cfg
 !kiosk/wipebench-kiosk
 !kiosk/systemd/*.service
-!*.cmd
-!*.bat
+!linux/packages.txt
+!linux/skel/**
 !*.md
 !.gitignore
 !.gitattributes
@@ -70,6 +70,7 @@ catalog/
 /winpe-startup/
 /catalog/
 /*.ps1
+!Start-WipeBenchKiosk.ps1
 *.live.ps1
 *.patched.ps1
 *.sad

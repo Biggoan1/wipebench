@@ -1,0 +1,288 @@
+<#
+.SYNOPSIS
+  Launch WipeBench 3.0 Kiosk natively on Windows (PowerShell 5.1, pure ASCII).
+
+.DESCRIPTION
+  Runs the exact same WipeBench Kiosk web UI (:8080) as the Linux appliance on Windows:
+    - Checks for Python 3.10+. If missing or older, offers to install/upgrade Python 3.12
+      via winget OR perform an isolated portable bin install into <RepoRoot>\bin\python\.
+    - Checks for WSL2 and optionally offers to install it (only needed if you want to build
+      custom Linux OS images locally instead of downloading prebuilt GitHub Releases).
+    - Self-elevates to Administrator for raw USB stick partitioning/flashing and DISM WIM export.
+    - Starts kiosk\station-web.py and opens Microsoft Edge/Chrome in clean --app Kiosk window.
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\Start-WipeBenchKiosk.ps1
+  powershell -ExecutionPolicy Bypass -File .\Start-WipeBenchKiosk.ps1 -ImageRoot D:\WipeBenchImages
+  powershell -ExecutionPolicy Bypass -File .\Start-WipeBenchKiosk.ps1 -NonInteractive -NoBrowser
+#>
+[CmdletBinding()]
+param(
+    [string]$ImageRoot = "C:\WipeBenchImages",
+    [int]$Port = 8080,
+    [string]$ListenHost = "127.0.0.1",
+    [switch]$InstallPythonWinget,
+    [switch]$InstallPythonPortable,
+    [switch]$InstallWSL,
+    [switch]$SkipWSLCheck,
+    [switch]$NonInteractive,
+    [switch]$NoBrowser,
+    [switch]$NoElevate
+)
+
+$ErrorActionPreference = 'Stop'
+$RepoRoot = $PSScriptRoot
+$KioskPy = Join-Path $RepoRoot "kiosk\station-web.py"
+$PortablePyDir = Join-Path $RepoRoot "bin\python"
+$PortablePyZipUrl = "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip"
+
+function Say([string]$Msg, [string]$Color = 'Gray') {
+    Write-Host $Msg -ForegroundColor $Color
+}
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $pr = New-Object Security.Principal.WindowsPrincipal($id)
+    return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+if (-not (Test-Path $KioskPy)) {
+    throw "Cannot find $KioskPy. Run Start-WipeBenchKiosk.ps1 from the WipeBench repository root."
+}
+
+Say "======================================================================" Cyan
+Say "   WIPEBENCH 3.0 KIOSK LAUNCHER (Windows)" Cyan
+Say "======================================================================" Cyan
+
+# 1. Self-elevate unless -NoElevate was passed
+if (-not $NoElevate -and -not (Test-IsAdmin)) {
+    Say "Requesting Administrator elevation (needed for USB partitioning, raw Linux flash, and DISM)..." Yellow
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
+                 '-ImageRoot', "`"$ImageRoot`"", '-Port', $Port, '-ListenHost', $ListenHost)
+    if ($InstallPythonWinget)   { $argList += '-InstallPythonWinget' }
+    if ($InstallPythonPortable) { $argList += '-InstallPythonPortable' }
+    if ($InstallWSL)            { $argList += '-InstallWSL' }
+    if ($SkipWSLCheck)          { $argList += '-SkipWSLCheck' }
+    if ($NonInteractive)        { $argList += '-NonInteractive' }
+    if ($NoBrowser)             { $argList += '-NoBrowser' }
+    Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList
+    return
+}
+
+# 2. Python 3.10+ detection, winget install/upgrade, or portable bin install
+function Get-PythonCandidate {
+    $cands = New-Object System.Collections.Generic.List[string]
+    $localBin = Join-Path $PortablePyDir "python.exe"
+    if (Test-Path $localBin) { $cands.Add($localBin) }
+    foreach ($name in @('python.exe', 'python3.exe')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd -and $cmd.Source -and ($cmd.Source -notlike '*\WindowsApps\*')) {
+            $cands.Add($cmd.Source)
+        }
+    }
+    foreach ($root in @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\Python'),
+        (Join-Path $env:ProgramFiles 'Python*'),
+        'C:\Python3*'
+    )) {
+        Get-ChildItem -Path $root -Filter 'python.exe' -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+            ForEach-Object { $cands.Add($_.FullName) }
+    }
+    $best = $null
+    $seen = @{}
+    foreach ($exe in $cands) {
+        if ($seen.ContainsKey($exe.ToLower())) { continue }
+        $seen[$exe.ToLower()] = $true
+        try {
+            $verOut = & $exe -c "import sys; print('%d.%d.%d' % sys.version_info[:3])" 2>$null
+            if ($verOut -match '^(\d+)\.(\d+)\.(\d+)$') {
+                $v = [version]$verOut.Trim()
+                if (-not $best -or $v -gt $best.Version) {
+                    $best = [pscustomobject]@{ Path = $exe; Version = $v }
+                }
+            }
+        } catch { }
+    }
+    return $best
+}
+
+function Install-PortablePython {
+    Say "Installing isolated portable Python 3.12 into $PortablePyDir ..." Cyan
+    New-Item -ItemType Directory -Path $PortablePyDir -Force | Out-Null
+    $zipPath = Join-Path $env:TEMP "wipebench-python-embed.zip"
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest -Uri $PortablePyZipUrl -OutFile $zipPath -UseBasicParsing
+    Expand-Archive -Path $zipPath -DestinationPath $PortablePyDir -Force
+    Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+    # Enable site/sys.path imports in python312._pth
+    $pth = Get-ChildItem -Path $PortablePyDir -Filter 'python*._pth' | Select-Object -First 1
+    if ($pth) {
+        $txt = Get-Content $pth.FullName -Raw
+        $txt = $txt -replace '#import site', 'import site'
+        Set-Content -Path $pth.FullName -Value $txt -Encoding ASCII
+    }
+    $exe = Join-Path $PortablePyDir "python.exe"
+    if (-not (Test-Path $exe)) { throw "Portable Python extraction did not produce $exe" }
+    Say "Portable Python installed OK: $exe" Green
+    return $exe
+}
+
+function Install-WingetPython {
+    $wg = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if (-not $wg) {
+        Say "winget.exe is not available on this Windows host. Falling back to isolated portable Python install." Yellow
+        return (Install-PortablePython)
+    }
+    Say "Installing Python 3.12 via winget..." Cyan
+    & winget.exe install -e --id Python.Python.3.12 --silent --accept-source-agreements --accept-package-agreements
+    # Refresh PATH from registry
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+    $found = Get-PythonCandidate
+    if ($found -and $found.Version -ge [version]'3.10.0') {
+        Say "Python $($found.Version) ready at $($found.Path)" Green
+        return $found.Path
+    }
+    Say "winget install did not expose Python 3.10+ immediately; using portable bin install." Yellow
+    return (Install-PortablePython)
+}
+
+$pyInfo = Get-PythonCandidate
+$pythonExe = $null
+$minPy = [version]'3.10.0'
+
+if ($pyInfo -and $pyInfo.Version -ge $minPy) {
+    $pythonExe = $pyInfo.Path
+    Say "[OK] Python $($pyInfo.Version) detected: $pythonExe" Green
+} elseif ($pyInfo) {
+    Say "[WARN] Older Python $($pyInfo.Version) detected at $($pyInfo.Path) (WipeBench Kiosk recommends Python 3.10+)." Yellow
+    if ($InstallPythonWinget) {
+        $pythonExe = Install-WingetPython
+    } elseif ($InstallPythonPortable) {
+        $pythonExe = Install-PortablePython
+    } elseif ($NonInteractive) {
+        $pythonExe = Install-PortablePython
+    } else {
+        Say "  [1] Upgrade to Python 3.12 via winget (Recommended)" White
+        Say "  [2] Keep system Python untouched; install isolated portable Python 3.12 in bin\python\" White
+        Say "  [3] Continue with Python $($pyInfo.Version)" Gray
+        $pick = Read-Host "Choose [1/2/3] (default 1)"
+        if ($pick -eq '2') { $pythonExe = Install-PortablePython }
+        elseif ($pick -eq '3') { $pythonExe = $pyInfo.Path }
+        else { $pythonExe = Install-WingetPython }
+    }
+} else {
+    Say "[INFO] Python 3.10+ is not installed." Yellow
+    if ($InstallPythonPortable) {
+        $pythonExe = Install-PortablePython
+    } elseif ($InstallPythonWinget -or $NonInteractive) {
+        $pythonExe = Install-WingetPython
+    } else {
+        Say "  [1] Install Python 3.12 via winget (Recommended)" White
+        Say "  [2] Isolated portable bin install into $PortablePyDir (no system changes)" White
+        Say "  [3] Cancel" Gray
+        $pick = Read-Host "Choose [1/2/3] (default 1)"
+        if ($pick -eq '3') { return }
+        elseif ($pick -eq '2') { $pythonExe = Install-PortablePython }
+        else { $pythonExe = Install-WingetPython }
+    }
+}
+
+# 3. Optional WSL2 check (only needed for building custom Linux OS images locally)
+function Test-WslDistroReady {
+    $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
+    if (-not $wsl) { return $false }
+    try {
+        $raw = & wsl.exe -l -q 2>$null
+        $lines = @($raw | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ -and $_ -notlike 'docker-desktop*' })
+        return ($LASTEXITCODE -eq 0 -and $lines.Count -gt 0)
+    } catch { return $false }
+}
+
+if (-not $SkipWSLCheck) {
+    if (Test-WslDistroReady) {
+        Say "[OK] WSL2 Linux distro detected (local Linux image builds enabled)." Green
+    } else {
+        if ($InstallWSL) {
+            Say "Installing WSL2 (Debian)..." Cyan
+            & wsl.exe --install -d Debian
+            Say "WSL2 install initiated. Reboot Windows if prompted to finish WSL2 setup." Yellow
+        } elseif (-not $NonInteractive) {
+            Say "[INFO] WSL2 is not installed (OPTIONAL)." Gray
+            Say "       You can download prebuilt Linux images from GitHub Releases directly inside the Kiosk UI." Gray
+            $ans = Read-Host "Install WSL2 (Debian) now for local Linux image builds? [y/N]"
+            if ($ans -match '^[Yy]') {
+                & wsl.exe --install -d Debian
+                Say "WSL2 install initiated. A reboot may be required before 'Build via WSL2' works." Yellow
+            }
+        }
+    }
+}
+
+# 4. Prepare ImageRoot directories & environment
+New-Item -ItemType Directory -Path $ImageRoot -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $ImageRoot 'payload\sources') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $ImageRoot 'payload\Drivers') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $ImageRoot 'branding') -Force | Out-Null
+
+$env:WIPEBENCH_IMAGES = $ImageRoot
+$env:WIPEBENCH_REPO = $RepoRoot
+$env:WIPEBENCH_BRAND_DIR = (Join-Path $ImageRoot 'branding')
+
+$url = "http://${ListenHost}:${Port}"
+
+# Check if Kiosk is already running on this port
+$alreadyRunning = $false
+try {
+    $null = Invoke-RestMethod -Uri "$url/api/system" -TimeoutSec 2 -ErrorAction Stop
+    $alreadyRunning = $true
+    Say "[OK] WipeBench Kiosk is already running at $url" Green
+} catch { }
+
+$serverProc = $null
+if (-not $alreadyRunning) {
+    Say "Starting WipeBench Kiosk server ($url) with ImageRoot=$ImageRoot ..." Cyan
+    $logOut = Join-Path $ImageRoot "kiosk-server.log"
+    $logErr = Join-Path $ImageRoot "kiosk-server.err.log"
+    $serverProc = Start-Process -FilePath $pythonExe `
+        -ArgumentList @("`"$KioskPy`"", "--host", $ListenHost, "--port", "$Port") `
+        -WorkingDirectory $RepoRoot `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput $logOut `
+        -RedirectStandardError $logErr `
+        -PassThru
+
+    $ready = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 500
+        try {
+            $sys = Invoke-RestMethod -Uri "$url/api/system" -TimeoutSec 2 -ErrorAction Stop
+            Say "[OK] WipeBench Kiosk $($sys.version_str) listening at $url (PID $($serverProc.Id))" Green
+            $ready = $true
+            break
+        } catch { }
+    }
+    if (-not $ready) {
+        Say "ERROR: Kiosk server failed to start. Check $logErr" Red
+        if (Test-Path $logErr) { Get-Content $logErr -Tail 20 }
+        throw "WipeBench Kiosk failed to start on $url"
+    }
+}
+
+# 5. Open Edge / Chrome in clean --app Kiosk window
+if (-not $NoBrowser) {
+    $browser = $null
+    foreach ($cand in @(
+        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
+        (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'),
+        (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe')
+    )) {
+        if ($cand -and (Test-Path $cand)) { $browser = $cand; break }
+    }
+    if ($browser) {
+        Say "Opening Kiosk UI window via $(Split-Path $browser -Leaf)..." Cyan
+        Start-Process -FilePath $browser -ArgumentList @("--app=$url", "--window-size=1360,860")
+    } else {
+        Start-Process $url
+    }
+}

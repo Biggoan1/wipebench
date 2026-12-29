@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """netmanager.py - Touchscreen Wi-Fi & Ethernet manager for WipeBench Kiosk (netplan/networkd + Live Debian fallback)."""
-import json, os, re, shutil, subprocess, time, yaml
+import json, os, re, shutil, socket, subprocess, time
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
+IS_WINDOWS = (os.name == "nt")
 NETPLAN_PATH = "/etc/netplan/60-wipebench-net.yaml"
 
 
@@ -62,6 +67,25 @@ def _write_netplan(data):
 
 
 def get_status():
+    if IS_WINDOWS:
+        ips = []
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip = info[4][0]
+                if ip and not ip.startswith("127.") and ip not in ips:
+                    ips.append(ip)
+        except Exception:
+            pass
+        return {
+            "interfaces": [{"name": "Windows Network", "kind": "ethernet", "state": "UP", "ips": ips}] if ips else [],
+            "wifi": {"iface": "", "connected": False, "ssid": "", "freq": "", "signal": ""},
+            "saved_ssids": [],
+            "eth_mode": "dhcp",
+            "eth_ip": ips[0] if ips else "",
+            "eth_gw": "",
+            "eth_dns": "",
+            "windows_managed": True,
+        }
     wif = _wifi_iface()
     ifaces = []
     try:
