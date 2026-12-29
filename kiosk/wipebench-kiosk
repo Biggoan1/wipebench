@@ -32,8 +32,9 @@ else
 fi
 
 # Disable Chrome password manager & autofill prompts in the kiosk profile
-CHROME_DIR="/home/john/.config/wipebench-chrome"
+CHROME_DIR="${HOME:-/home/john}/.config/wipebench-chrome"
 mkdir -p "$CHROME_DIR/Default"
+rm -f "$CHROME_DIR/SingletonLock" "$CHROME_DIR/SingletonSocket" "$CHROME_DIR/SingletonCookie"
 python3 - "$CHROME_DIR/Default/Preferences" <<'PY' 2>/dev/null || true
 import json, os, sys
 p = sys.argv[1]
@@ -53,6 +54,27 @@ with open(p, "w", encoding="utf-8") as f:
     json.dump(d, f)
 PY
 
+# Launch Chrome via a dedicated helper script so Sway never splits arguments on commas (e.g. --disable-features=A,B)
+CHROME_RUN="$XDG_RUNTIME_DIR/wipebench-chrome.sh"
+BROWSER="$(command -v google-chrome-stable || command -v chromium || command -v chromium-browser || echo google-chrome-stable)"
+cat > "$CHROME_RUN" <<EOF
+#!/usr/bin/env bash
+exec "${BROWSER}" \
+  --ozone-platform=wayland \
+  --kiosk \
+  --start-fullscreen \
+  --no-first-run \
+  --noerrdialogs \
+  --disable-infobars \
+  --disable-session-crashed-bubble \
+  --disable-features=TranslateUI,PasswordManagerOnboarding \
+  --password-store=basic \
+  --overscroll-history-navigation=0 \
+  --user-data-dir="${CHROME_DIR}" \
+  http://127.0.0.1:8080
+EOF
+chmod 755 "$CHROME_RUN"
+
 SWAY_CFG="$XDG_RUNTIME_DIR/wipebench-sway.conf"
 cat > "$SWAY_CFG" <<EOF
 # WipeBench Kiosk — Auto-Scaled Full-Screen Kiosk (detected width=${NATIVE_W}px -> scale ${SCALE})
@@ -67,7 +89,7 @@ for_window [app_id="WipeBenchPortal"] floating enable, border normal 2, resize s
 for_window [class="WipeBenchPortal"] floating enable, border normal 2, resize set 960 640, move position center
 bindsym Mod1+F4 kill
 
-exec google-chrome-stable --ozone-platform=wayland --kiosk --start-fullscreen --no-first-run --noerrdialogs --disable-infobars --disable-session-crashed-bubble --disable-features=TranslateUI,PasswordManagerOnboarding --password-store=basic --overscroll-history-navigation=0 --user-data-dir=${CHROME_DIR} http://127.0.0.1:8080
+exec ${CHROME_RUN}
 EOF
 
 for i in $(seq 1 20); do
