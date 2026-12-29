@@ -659,14 +659,21 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
               <option value="skip">Skip Drivers (boot + install.wim only)</option>
             </select>
           </div>
-          <div>
-            <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Custom Payload (AES-256)</div>
-            <select id="b-custom-select" style="width:100%">
-              <option value="">None (Standard clean Windows 11)</option>
-            </select>
+          <div class="grid2" style="gap:10px">
+            <div>
+              <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Custom Payload (AES-256)</div>
+              <select id="b-custom-select" style="width:100%">
+                <option value="">None (Standard clean Windows 11)</option>
+              </select>
+            </div>
+            <div>
+              <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Organization Branding</div>
+              <select id="b-brand-select" style="width:100%">
+                <option value="">None (Generic WipeBench)</option>
+              </select>
+            </div>
           </div>
           <div class="row">
-            <label class="chk" id="lbl-brand" style="display:none"><input type="checkbox" id="b-brand"> <span id="lbl-brand-txt">Apply Organization Branding</span></label>
             <label class="chk"><input type="checkbox" id="b-skippay"> Skip Payload (EFI + Linux only)</label>
             <label class="chk"><input type="checkbox" id="b-upgwim"> Update install.wim on Upgrade</label>
           </div>
@@ -865,9 +872,21 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
     </div>
     <div class="card">
       <h2>
-        <span>Organization Branding (Optional — Applied to This Kiosk &amp; Branded Sticks)</span>
-        <button type="button" class="btn sm danger" onclick="resetBrand()">Reset to Generic</button>
+        <span>Organization Branding Profiles (Generic by Default — Select on Tab 2)</span>
+        <div class="row">
+          <button type="button" class="btn sm" id="btn-br-activate" onclick="activateBrandProfile()" style="display:none">Apply to This Kiosk</button>
+          <button type="button" class="btn sm danger" id="btn-br-del" onclick="deleteBrandProfile()" style="display:none">Delete Profile</button>
+          <button type="button" class="btn sm danger" onclick="resetBrand()">Reset Kiosk to Generic</button>
+        </div>
       </h2>
+      <div class="row" style="gap:8px;margin-bottom:10px;align-items:center">
+        <span style="font-size:13px;color:var(--muted);font-weight:700">Profile:</span>
+        <select id="br-profile-select" style="flex:1;min-width:200px" onchange="onBrandProfileSelect()">
+          <option value="active">Active Kiosk Branding</option>
+          <option value="__new__">+ New Saved Profile</option>
+        </select>
+        <input type="text" id="br-profile-name" data-osk="1" placeholder="New profile name (e.g. Lab, Client A)" style="flex:1;min-width:180px;display:none">
+      </div>
       <div class="grid2" style="gap:10px;margin-bottom:10px">
         <div>
           <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Organization Name</div>
@@ -1734,7 +1753,8 @@ async function confirmBuild(){
   const customId = (document.getElementById('b-custom-select') || {}).value || '';
   const custom = !!customId;
   const cpObj = customPayloads.find(x => x.id === customId);
-  const applyBrand = !!(document.getElementById('b-brand') && document.getElementById('b-brand').checked);
+  const brandProfile = (document.getElementById('b-brand-select') || {}).value || '';
+  const bpObj = brandProfiles.find(x => x.id === brandProfile);
   const skippay = document.getElementById('b-skippay').checked;
   let customPass = '';
   if (custom && !skippay && (!cpObj || cpObj.encrypted)) {
@@ -1743,10 +1763,11 @@ async function confirmBuild(){
     customPass = pw;
   }
   const cpLbl = custom ? `, +Custom:${cpObj ? cpObj.name : customId}` : '';
-  if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers}${cpLbl}${applyBrand?', +Branding':''})?`)) return;
+  const bpLbl = brandProfile ? `, +Brand:${bpObj ? bpObj.name : brandProfile}` : '';
+  if(!confirm(`ERASE ALL DATA on ${d.path} (${d.model} ${d.size_gb} GB) and build WipeBench (${variant}, drivers=${drivers}${cpLbl}${bpLbl})?`)) return;
   try {
     await api('/api/build/start', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_custom:custom, custom_payload:customId, custom_passphrase:customPass, skip_payload:skippay, apply_brand:applyBrand})});
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_custom:custom, custom_payload:customId, custom_passphrase:customPass, skip_payload:skippay, apply_brand:!!brandProfile, brand_profile:brandProfile})});
     pollJob();
     scrollToBuildLog();
   } catch(e){ alert(e.message); }
@@ -1760,7 +1781,8 @@ async function confirmUpgrade(){
   const customId = (document.getElementById('b-custom-select') || {}).value || '';
   const custom = !!customId;
   const cpObj = customPayloads.find(x => x.id === customId);
-  const applyBrand = !!(document.getElementById('b-brand') && document.getElementById('b-brand').checked);
+  const brandProfile = (document.getElementById('b-brand-select') || {}).value || '';
+  const bpObj = brandProfiles.find(x => x.id === brandProfile);
   let customPass = '';
   if (custom && (!cpObj || cpObj.encrypted)) {
     const pw = await promptCustomPassphrase(customId);
@@ -1775,18 +1797,19 @@ async function confirmUpgrade(){
     return alert('Could not inspect stick: ' + e.message);
   }
   const cpLbl = custom ? `, +Custom:${cpObj ? cpObj.name : customId}` : '';
+  const bpLbl = brandProfile ? `, +Brand:${bpObj ? bpObj.name : brandProfile}` : '';
   let msg;
   if (chk && chk.up_to_date) {
-    msg = `Stick ${d.path} (${d.model}) is ALREADY on the latest version (v${chk.stick_version} · build ${chk.stick_build}, ${variant}).\n\nClick OK to still sync P1/Tools/Kiosk/Drivers (${drivers}${cpLbl}${applyBrand?', +Branding':''}) — the 8 GiB Linux reflash will be skipped — or Cancel to skip.`;
+    msg = `Stick ${d.path} (${d.model}) is ALREADY on the latest version (v${chk.stick_version} · build ${chk.stick_build}, ${variant}).\n\nClick OK to still sync P1/Tools/Kiosk/Drivers (${drivers}${cpLbl}${bpLbl}) — the 8 GiB Linux reflash will be skipped — or Cancel to skip.`;
   } else {
     const cur = (chk && chk.stick_version) ? `v${chk.stick_version} (${chk.stick_build})` : 'older / unknown';
     const lat = chk ? `v${chk.kiosk_version} (${chk.kiosk_build})` : 'latest';
-    msg = `Update available on ${d.path} (${d.model}):\n  Stick: ${cur}\n  Kiosk: ${lat}\n\nUpgrade in-place? Updates EFI/GRUB + Linux (${variant}) + Tools + Kiosk + Drivers (${drivers}${cpLbl}${applyBrand?', +Branding':''}) while keeping Evidence/.`;
+    msg = `Update available on ${d.path} (${d.model}):\n  Stick: ${cur}\n  Kiosk: ${lat}\n\nUpgrade in-place? Updates EFI/GRUB + Linux (${variant}) + Tools + Kiosk + Drivers (${drivers}${cpLbl}${bpLbl}) while keeping Evidence/.`;
   }
   if(!confirm(msg)) return;
   try {
     await api('/api/build/upgrade', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_wim:upgWim, include_kiosk:true, include_custom:custom, custom_payload:customId, custom_passphrase:customPass, apply_brand:applyBrand})});
+      body: JSON.stringify({dev:selectedDisk, variant, drivers_mode:drivers, include_wim:upgWim, include_kiosk:true, include_custom:custom, custom_payload:customId, custom_passphrase:customPass, apply_brand:!!brandProfile, brand_profile:brandProfile})});
     pollJob();
     scrollToBuildLog();
   } catch(e){ alert(e.message); }
@@ -2268,19 +2291,90 @@ async function saveWipePolicy(){
     msg.innerHTML = `<span class="badge red">Save failed: ${esc(e.message)}</span>`;
   }
 }
+let brandProfiles = [];
+let activeBrandCache = {};
+
+function populateBrandSelects(){
+  const bsel = document.getElementById('b-brand-select');
+  if (bsel) {
+    const prev = bsel.value;
+    bsel.innerHTML = '<option value="">None (Generic WipeBench)</option>' +
+      brandProfiles.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+    if (Array.from(bsel.options).some(o => o.value === prev)) bsel.value = prev;
+  }
+  const psel = document.getElementById('br-profile-select');
+  if (psel) {
+    const prevP = psel.value || 'active';
+    const saved = brandProfiles.filter(p => p.id !== 'active');
+    psel.innerHTML = '<option value="active">Active Kiosk Branding</option>' +
+      saved.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('') +
+      '<option value="__new__">+ New Saved Profile</option>';
+    if (Array.from(psel.options).some(o => o.value === prevP)) psel.value = prevP;
+  }
+}
+function onBrandProfileSelect(){
+  const psel = document.getElementById('br-profile-select');
+  const pid = psel ? psel.value : 'active';
+  const nameInp = document.getElementById('br-profile-name');
+  const btnAct = document.getElementById('btn-br-activate');
+  const btnDel = document.getElementById('btn-br-del');
+  const isNew = (pid === '__new__');
+  const isSaved = (!isNew && pid !== 'active');
+  if (nameInp) nameInp.style.display = isNew ? '' : 'none';
+  if (btnAct) btnAct.style.display = isSaved ? '' : 'none';
+  if (btnDel) btnDel.style.display = isSaved ? '' : 'none';
+  let data = activeBrandCache;
+  if (isNew) {
+    data = {org_name: '', app_title: 'WIPEBENCH KIOSK', policy_name: 'Media Sanitization Policy', accent_color: '', has_logo: false};
+  } else if (isSaved) {
+    data = brandProfiles.find(p => p.id === pid) || activeBrandCache;
+  }
+  const brOrg = document.getElementById('br-org');
+  const brTitle = document.getElementById('br-title');
+  const brPol = document.getElementById('br-policy');
+  const brCol = document.getElementById('br-color');
+  const brPick = document.getElementById('br-color-pick');
+  const brPrev = document.getElementById('br-logo-prev');
+  if (brOrg) brOrg.value = data.org_name || '';
+  if (brTitle) brTitle.value = data.app_title || 'WIPEBENCH KIOSK';
+  if (brPol) brPol.value = data.policy_name || 'Media Sanitization Policy';
+  if (brCol) brCol.value = data.accent_color || '';
+  if (brPick && data.accent_color) brPick.value = data.accent_color;
+  if (brPrev) {
+    brPrev.style.display = data.has_logo ? '' : 'none';
+    if (data.has_logo) brPrev.src = '/brand-logo.png?profile=' + encodeURIComponent(isSaved ? pid : 'active') + '&t=' + Date.now();
+  }
+}
 async function saveBrand(){
   const msg = document.getElementById('br-msg');
+  const psel = document.getElementById('br-profile-select');
+  const pid = psel ? psel.value : 'active';
+  const pname = (document.getElementById('br-profile-name') || {}).value || '';
+  const org_name = document.getElementById('br-org').value.trim();
+  if (pid === '__new__' && !pname.trim() && !org_name) {
+    msg.innerHTML = '<span class="badge red">Enter a Profile Name or Organization Name first.</span>';
+    return;
+  }
   msg.innerHTML = '<span class="badge amber">Saving branding…</span>';
   try {
     const body = {
-      org_name: document.getElementById('br-org').value,
+      profile_id: pid === '__new__' ? (pname.trim() || org_name) : pid,
+      profile_name: pid === '__new__' ? (pname.trim() || org_name) : '',
+      org_name,
       app_title: document.getElementById('br-title').value,
       policy_name: document.getElementById('br-policy').value,
       accent_color: document.getElementById('br-color').value,
     };
     const b = await api('/api/system/brand', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
-    msg.innerHTML = `<span class="badge green">Branding saved (${esc(b.org_name || 'Generic')}) — reloading header…</span>`;
-    setTimeout(() => location.reload(), 600);
+    if (pid === 'active') {
+      msg.innerHTML = `<span class="badge green">Active Kiosk branding saved (${esc(b.org_name || 'Generic')}) — reloading header…</span>`;
+      setTimeout(() => location.reload(), 600);
+    } else {
+      if (document.getElementById('br-profile-name')) document.getElementById('br-profile-name').value = '';
+      await loadSys();
+      if (psel && b.profile_id) { psel.value = b.profile_id; onBrandProfileSelect(); }
+      msg.innerHTML = `<span class="badge green">Saved profile "${esc(b.org_name || b.profile_id)}" — now available in Tab 2 Branding dropdown!</span>`;
+    }
   } catch(e) {
     msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
   }
@@ -2290,20 +2384,53 @@ function uploadBrandLogo(input){
   if (!f) return;
   const msg = document.getElementById('br-msg');
   if (f.size > 512 * 1024) { msg.innerHTML = '<span class="badge red">Logo must be under 512 KB.</span>'; return; }
+  const psel = document.getElementById('br-profile-select');
+  const pid = psel ? psel.value : 'active';
+  const pname = (document.getElementById('br-profile-name') || {}).value || document.getElementById('br-org').value.trim();
+  const effPid = pid === '__new__' ? pname : pid;
+  if (pid === '__new__' && !pname) { msg.innerHTML = '<span class="badge red">Enter a Profile Name or Organization Name before uploading a logo.</span>'; return; }
   const reader = new FileReader();
   reader.onload = async () => {
     msg.innerHTML = '<span class="badge amber">Uploading logo…</span>';
     try {
-      await api('/api/system/brand/logo', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({data_url: reader.result})});
+      await api('/api/system/brand/logo', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({data_url: reader.result, profile_id: effPid, profile_name: pname})});
       const prev = document.getElementById('br-logo-prev');
-      if (prev) { prev.src = '/brand-logo.png?t=' + Date.now(); prev.style.display = ''; }
-      msg.innerHTML = '<span class="badge green">Logo saved — reloading header…</span>';
-      setTimeout(() => location.reload(), 600);
+      if (prev) { prev.src = '/brand-logo.png?profile=' + encodeURIComponent(effPid) + '&t=' + Date.now(); prev.style.display = ''; }
+      if (pid === 'active') {
+        msg.innerHTML = '<span class="badge green">Logo saved — reloading header…</span>';
+        setTimeout(() => location.reload(), 600);
+      } else {
+        await loadSys();
+        msg.innerHTML = '<span class="badge green">Profile logo saved!</span>';
+      }
     } catch(e) {
       msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`;
     }
   };
   reader.readAsDataURL(f);
+}
+async function activateBrandProfile(){
+  const pid = (document.getElementById('br-profile-select') || {}).value || '';
+  if (!pid || pid === 'active' || pid === '__new__') return;
+  const msg = document.getElementById('br-msg');
+  try {
+    await api('/api/system/brand/activate', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({profile_id: pid})});
+    msg.innerHTML = '<span class="badge green">Applied profile to this Kiosk — reloading header…</span>';
+    setTimeout(() => location.reload(), 600);
+  } catch(e) { msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`; }
+}
+async function deleteBrandProfile(){
+  const pid = (document.getElementById('br-profile-select') || {}).value || '';
+  if (!pid || pid === 'active' || pid === '__new__') return;
+  if (!confirm(`Delete saved branding profile "${pid}"?`)) return;
+  const msg = document.getElementById('br-msg');
+  try {
+    await api('/api/system/brand/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({profile_id: pid})});
+    document.getElementById('br-profile-select').value = 'active';
+    await loadSys();
+    onBrandProfileSelect();
+    msg.innerHTML = `<span class="badge green">Deleted branding profile "${esc(pid)}".</span>`;
+  } catch(e) { msg.innerHTML = `<span class="badge red">${esc(e.message)}</span>`; }
 }
 async function resetBrand(){
   if (!confirm('Reset this Kiosk back to generic WipeBench branding (removes org name, accent color, and logo)?')) return;
@@ -2453,25 +2580,24 @@ async function loadSys(){
     customPayloads = vinfo.custom_payloads || [];
     populateCustomPayloadSelects();
     const br = s.brand || {};
-    const lblBrand = document.getElementById('lbl-brand');
-    const lblBrandTxt = document.getElementById('lbl-brand-txt');
-    if (lblBrand) {
-      lblBrand.style.display = br.is_branded ? '' : 'none';
-      if (!br.is_branded && document.getElementById('b-brand')) document.getElementById('b-brand').checked = false;
+    activeBrandCache = br;
+    brandProfiles = vinfo.brand_profiles || [];
+    populateBrandSelects();
+    const psel = document.getElementById('br-profile-select');
+    if (!psel || psel.value === 'active') {
+      const brOrg = document.getElementById('br-org');
+      const brTitle = document.getElementById('br-title');
+      const brPol = document.getElementById('br-policy');
+      const brCol = document.getElementById('br-color');
+      const brPick = document.getElementById('br-color-pick');
+      const brPrev = document.getElementById('br-logo-prev');
+      if (brOrg && document.activeElement !== brOrg) brOrg.value = br.org_name || '';
+      if (brTitle && document.activeElement !== brTitle) brTitle.value = br.app_title || 'WIPEBENCH KIOSK';
+      if (brPol && document.activeElement !== brPol) brPol.value = br.policy_name || 'Media Sanitization Policy';
+      if (brCol && document.activeElement !== brCol) brCol.value = br.accent_color || '';
+      if (brPick && br.accent_color) brPick.value = br.accent_color;
+      if (brPrev) brPrev.style.display = br.has_logo ? '' : 'none';
     }
-    if (lblBrandTxt && br.org_name) lblBrandTxt.textContent = `Apply Branding (${br.org_name})`;
-    const brOrg = document.getElementById('br-org');
-    const brTitle = document.getElementById('br-title');
-    const brPol = document.getElementById('br-policy');
-    const brCol = document.getElementById('br-color');
-    const brPick = document.getElementById('br-color-pick');
-    const brPrev = document.getElementById('br-logo-prev');
-    if (brOrg && document.activeElement !== brOrg) brOrg.value = br.org_name || '';
-    if (brTitle && document.activeElement !== brTitle) brTitle.value = br.app_title || 'WIPEBENCH KIOSK';
-    if (brPol && document.activeElement !== brPol) brPol.value = br.policy_name || 'Media Sanitization Policy';
-    if (brCol && document.activeElement !== brCol) brCol.value = br.accent_color || '';
-    if (brPick && br.accent_color) brPick.value = br.accent_color;
-    if (brPrev) brPrev.style.display = br.has_logo ? '' : 'none';
     const wp = s.wipe_policy || {};
     const wpStrat = document.getElementById('wp-strategy');
     const wpMeth = document.getElementById('wp-method');
@@ -2649,10 +2775,13 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return self._send(200, page, "text/html; charset=utf-8")
             if p == "/brand-logo.png":
-                if os.path.isfile(br.BRAND_LOGO):
-                    b = br.load_brand()
-                    return self._send(200, open(br.BRAND_LOGO, "rb").read(), b.get("logo_mime", "image/png"))
+                prof_id = parse_qs(u.query).get("profile", [""])[0]
+                blob, mime = br.get_logo_bytes(prof_id)
+                if blob:
+                    return self._send(200, blob, mime)
                 return self._json(404, {"error": "logo not found"})
+            if p == "/api/system/brand/profiles":
+                return self._json(200, br.list_profiles())
             if p == "/api/dock/status":
                 force = (parse_qs(u.query).get("force", ["0"])[0] == "1")
                 return self._json(200, dock_status(force=force))
@@ -2789,7 +2918,8 @@ class Handler(BaseHTTPRequestHandler):
                 include_custom = bool(body.get("include_custom", False)) or bool(custom_payload)
                 custom_passphrase = body.get("custom_passphrase", "")
                 skip_payload = bool(body.get("skip_payload", False))
-                apply_brand = bool(body.get("apply_brand", False))
+                brand_profile = body.get("brand_profile", "")
+                apply_brand = bool(body.get("apply_brand", False)) or bool(brand_profile)
                 if include_custom and not skip_payload:
                     sb.verify_custom_passphrase(custom_passphrase, payload_id=custom_payload)
                 _start_job(
@@ -2799,7 +2929,7 @@ class Handler(BaseHTTPRequestHandler):
                         dev, variant=variant, drivers_mode=drivers_mode,
                         include_custom=include_custom, custom_payload=custom_payload,
                         custom_passphrase=custom_passphrase,
-                        skip_payload=skip_payload, apply_brand=apply_brand,
+                        skip_payload=skip_payload, apply_brand=apply_brand, brand_profile=brand_profile,
                         log_cb=_job_log, progress_cb=_job_prog,
                     ),
                 )
@@ -2820,7 +2950,8 @@ class Handler(BaseHTTPRequestHandler):
                 include_custom = bool(body.get("include_custom", False)) or bool(custom_payload)
                 custom_passphrase = body.get("custom_passphrase", "")
                 force_p2 = bool(body.get("force_p2", False))
-                apply_brand = bool(body.get("apply_brand", False))
+                brand_profile = body.get("brand_profile", "")
+                apply_brand = bool(body.get("apply_brand", False)) or bool(brand_profile)
                 if include_custom:
                     sb.verify_custom_passphrase(custom_passphrase, payload_id=custom_payload)
                 _start_job(
@@ -2831,7 +2962,7 @@ class Handler(BaseHTTPRequestHandler):
                         include_wim=include_wim, include_kiosk=include_kiosk,
                         include_custom=include_custom, custom_payload=custom_payload,
                         custom_passphrase=custom_passphrase,
-                        force_p2=force_p2, apply_brand=apply_brand,
+                        force_p2=force_p2, apply_brand=apply_brand, brand_profile=brand_profile,
                         log_cb=_job_log, progress_cb=_job_prog,
                     ),
                 )
@@ -2990,9 +3121,21 @@ class Handler(BaseHTTPRequestHandler):
                     app_title=body.get("app_title", "WIPEBENCH KIOSK"),
                     policy_name=body.get("policy_name", "Media Sanitization Policy"),
                     accent_color=body.get("accent_color", ""),
+                    profile_id=body.get("profile_id", ""),
+                    profile_name=body.get("profile_name", ""),
+                    set_active=bool(body.get("set_active", False)),
                 ))
             if p == "/api/system/brand/logo":
-                return self._json(200, br.save_logo(body.get("data_url", ""), mime=body.get("mime", "image/png")))
+                return self._json(200, br.save_logo(
+                    body.get("data_url", ""),
+                    mime=body.get("mime", "image/png"),
+                    profile_id=body.get("profile_id", ""),
+                    profile_name=body.get("profile_name", ""),
+                ))
+            if p == "/api/system/brand/activate":
+                return self._json(200, br.activate_profile(body.get("profile_id", "")))
+            if p == "/api/system/brand/delete":
+                return self._json(200, br.delete_profile(body.get("profile_id", "")))
             if p == "/api/system/brand/reset":
                 return self._json(200, br.reset_brand())
             if p == "/api/system/git-update":
