@@ -382,18 +382,77 @@ def _http_get(url, dest=None, timeout=60):
 
 
 def _dir_stats(path):
+    """Fast recursive size + .inf count using os.scandir (avoids extra stat syscalls on Windows NTFS)."""
     total = 0
     infs = 0
-    for root, _, files in os.walk(path):
-        for fn in files:
-            fp = os.path.join(root, fn)
-            try:
-                total += os.path.getsize(fp)
-            except OSError:
-                pass
-            if fn.lower().endswith(".inf"):
-                infs += 1
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                            if entry.name.lower().endswith(".inf"):
+                                infs += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
     return total, infs
+
+
+def _rmtree_force(path):
+    """Remove a directory tree cleanly on both Linux and Windows (clears read-only attributes)."""
+    import stat
+    def _onerr(func, p, exc_info):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except Exception:
+            pass
+    shutil.rmtree(path, onerror=_onerr)
+
+
+def delete_pack(folder, drivers_root=None):
+    """Delete an installed driver pack folder and remove its entries from sku-index.json."""
+    root = drivers_root or DRIVERS_ROOT
+    name = (folder or "").strip()
+    if not name or name.startswith(".") or "/" in name or "\\" in name or ".." in name:
+        raise RuntimeError(f"Invalid driver pack folder name: {folder!r}")
+    pdir = os.path.join(root, name)
+    if not os.path.isdir(pdir):
+        raise RuntimeError(f"Driver pack '{name}' not found.")
+    # Guard against path traversal via realpath
+    if os.path.dirname(os.path.realpath(pdir)) != os.path.realpath(root):
+        raise RuntimeError("Refusing to delete path outside Drivers root.")
+    sz, _ = _dir_stats(pdir)
+    _rmtree_force(pdir)
+
+    # Clean stale references from sku-index.json if present
+    si = os.path.join(root, "sku-index.json")
+    if os.path.isfile(si):
+        try:
+            j = json.loads(open(si, "r", encoding="utf-8-sig").read())
+            skus = j.get("skus")
+            if isinstance(skus, dict):
+                changed = False
+                for k in list(skus.keys()):
+                    val = skus[k]
+                    folder_val = val.get("folder") if isinstance(val, dict) else str(val)
+                    if folder_val == name:
+                        del skus[k]
+                        changed = True
+                if changed:
+                    with open(si, "w", encoding="utf-8") as f:
+                        json.dump(j, f, indent=2)
+        except Exception:
+            pass
+
+    return {"ok": True, "deleted": name, "freed_mb": round(sz / (1024 * 1024), 1)}
 
 
 def audit(drivers_root=None):

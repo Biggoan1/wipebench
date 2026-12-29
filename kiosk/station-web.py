@@ -787,9 +787,10 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
           <button class="btn sm" onclick="openVendorModal()">+ Vendors / Import</button>
           <button class="btn sm amber" onclick="rebuildGeneric()">Rebuild .generic</button>
           <button class="btn sm" onclick="rebuildSku()">Rebuild SKU Index</button>
-          <button class="btn sm" onclick="loadDrivers(true)">Refresh</button>
+          <button class="btn sm" id="btn-drv-refresh" onclick="loadDrivers(true, this)">Refresh</button>
         </div>
       </h2>
+      <div id="d-path" style="font-size:12px;color:var(--muted);margin:-4px 0 8px"></div>
       <div id="d-updates"></div>
       <div class="row" style="margin:10px 0">
         <select id="d-search-vendor" style="min-width:160px">
@@ -809,7 +810,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       <h2><span>Installed Packs</span><input type="text" id="d-filter" data-osk="1" placeholder="Filter installed…" oninput="renderInstalled()" style="min-height:36px;padding:6px 10px;width:220px"></h2>
       <div class="scroll">
         <table>
-          <thead><tr><th>Model</th><th>Vendor</th><th>Version</th><th>Released</th><th>SKUs</th><th>Size</th></tr></thead>
+          <thead><tr><th>Model</th><th>Vendor</th><th>Version</th><th>Released</th><th>SKUs</th><th>Size</th><th style="width:84px">Action</th></tr></thead>
           <tbody id="d-installed"></tbody>
         </table>
       </div>
@@ -2160,15 +2161,32 @@ async function importCustomPack(){
     scrollToDriverLog();
   } catch(e){ document.getElementById('imp-msg').innerHTML = `<span class="badge red">${esc(e.message)}</span>`; }
 }
-async function loadDrivers(force){
+async function loadDrivers(force, btn){
   loadVendors();
+  const rbtn = btn || document.getElementById('btn-drv-refresh');
+  const sumEl = document.getElementById('d-summary');
+  if (force && rbtn) {
+    rbtn.disabled = true;
+    rbtn.textContent = 'Refreshing…';
+  }
+  if (force && sumEl) sumEl.textContent = 'scanning driver library…';
   try {
-    const a = await api('/api/drivers/audit' + (force?'?force=1':''));
+    const qs = force ? ('?force=1&_t=' + Date.now()) : ('?_t=' + Date.now());
+    const a = await api('/api/drivers/audit' + qs);
     installedPacks = a.packs || [];
     const gen = a.generic ? `· .generic ${a.generic.size_gb} GB` : '';
-    document.getElementById('d-summary').textContent = `${a.pack_count} packs · ${a.total_gb} GB · ${a.sku_count} SKUs ${gen}`;
+    if (sumEl) sumEl.textContent = `${a.pack_count} packs · ${a.total_gb} GB · ${a.sku_count} SKUs ${gen}`;
+    const dp = document.getElementById('d-path');
+    if (dp && a.drivers_root) dp.textContent = `Path: ${a.drivers_root}`;
     renderInstalled();
-  } catch(e){ document.getElementById('d-summary').textContent = e.message; }
+    if (force && rbtn) {
+      rbtn.textContent = 'Refreshed ✓';
+      setTimeout(() => { rbtn.textContent = 'Refresh'; rbtn.disabled = false; }, 1200);
+    }
+  } catch(e){
+    if (sumEl) sumEl.textContent = e.message;
+    if (rbtn) { rbtn.textContent = 'Refresh'; rbtn.disabled = false; }
+  }
 }
 function renderInstalled(){
   const q = (document.getElementById('d-filter').value||'').toLowerCase();
@@ -2178,7 +2196,23 @@ function renderInstalled(){
     <td><span class="badge teal">${esc(p.vendor)}</span></td>
     <td>${esc(p.version||'-')}</td><td>${esc(p.released||'-')}</td>
     <td style="font-size:12px;max-width:180px;overflow:hidden;text-overflow:ellipsis">${esc(p.skus||'-')}</td>
-    <td>${p.size_mb} MB ${p.has_wim ? '<span class="badge green">WIM</span>' : ''}</td></tr>`).join('') || '<tr><td colspan="6">No packs found.</td></tr>';
+    <td>${p.size_mb} MB ${p.has_wim ? '<span class="badge green">WIM</span>' : '<span class="badge">DIR</span>'}</td>
+    <td><button type="button" class="btn sm danger" onclick="deleteDriverPack(${JSON.stringify(p.folder).replace(/"/g, '&quot;')}, ${JSON.stringify(p.model).replace(/"/g, '&quot;')}, this)">Delete</button></td></tr>`).join('') || '<tr><td colspan="7">No packs found.</td></tr>';
+}
+async function deleteDriverPack(folder, model, btn){
+  if (!confirm(`Delete driver pack "${model}" (${folder}) from disk?`)) return;
+  if (btn) { btn.disabled = true; btn.textContent = '…'; }
+  try {
+    const r = await api('/api/drivers/delete', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({folder})
+    });
+    await loadDrivers(true);
+    loadSys();
+  } catch(e){
+    alert('Delete failed: ' + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = 'Delete'; }
+  }
 }
 let outdatedPacks = [];
 let searchHits = [];
@@ -3221,6 +3255,10 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/drivers/vendors/delete":
                 ok = dm.delete_custom_vendor(body.get("id", ""))
                 return self._json(200, {"ok": ok})
+            if p == "/api/drivers/delete":
+                res = dm.delete_pack(body.get("folder", ""))
+                AUDIT_CACHE["ts"] = 0
+                return self._json(200, res)
             if p == "/api/drivers/import":
                 vendor = body.get("vendor", "")
                 model = body.get("model", "")
