@@ -742,10 +742,10 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
             <label class="chk"><input type="checkbox" id="b-skippay"> Skip Payload (EFI + Linux only)</label>
             <label class="chk"><input type="checkbox" id="b-upgwim"> Update install.wim on Upgrade</label>
           </div>
-          <div class="row" style="margin-top:6px">
-            <button class="btn primary" id="btn-upgrade" onclick="confirmUpgrade()" style="flex:1">UPGRADE STICK</button>
-            <button class="btn amber" id="btn-sync" onclick="confirmSync()" style="flex:1">SYNC DRIVERS ONLY</button>
-            <button class="btn danger" id="btn-build" onclick="confirmBuild()" style="flex:1">BUILD NEW STICK</button>
+          <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;align-items:stretch;margin-top:6px">
+            <button class="btn primary" id="btn-upgrade" onclick="confirmUpgrade()" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center">UPGRADE STICK</button>
+            <button class="btn amber" id="btn-sync" onclick="confirmSync()" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center">SYNC DRIVERS ONLY</button>
+            <button class="btn danger" id="btn-build" onclick="confirmBuild()" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center">BUILD NEW STICK</button>
           </div>
         </div>
       </div>
