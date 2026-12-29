@@ -106,6 +106,7 @@ function Get-PythonCandidate {
     }
     foreach ($root in @(
         (Join-Path $env:LOCALAPPDATA 'Programs\Python'),
+        'C:\Users\*\AppData\Local\Programs\Python',
         (Join-Path $env:ProgramFiles 'Python*'),
         'C:\Python3*'
     )) {
@@ -150,14 +151,56 @@ function Install-PortablePython {
     return $exe
 }
 
+function Test-WingetRunnable([string]$ExePath) {
+    if (-not $ExePath -or -not (Test-Path $ExePath)) { return $false }
+    try {
+        $null = & $ExePath --version 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch { return $false }
+}
+
+function Get-WingetExe {
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($cmd -and (Test-WingetRunnable $cmd.Source)) { return $cmd.Source }
+
+    $ap = Get-AppxPackage -Name Microsoft.DesktopAppInstaller -ErrorAction SilentlyContinue |
+        Sort-Object Version -Descending | Select-Object -First 1
+    if ($ap -and $ap.InstallLocation) {
+        $cand = Join-Path $ap.InstallLocation 'winget.exe'
+        if (Test-WingetRunnable $cand) { return $cand }
+    }
+
+    # When UAC elevates to a different admin account (over-the-shoulder UAC),
+    # Microsoft.DesktopAppInstaller may be installed for the console user but not
+    # yet registered in the elevated admin's profile (causing PATH miss / Access Denied).
+    try {
+        Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -ErrorAction SilentlyContinue
+    } catch { }
+
+    $alias = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
+    if (Test-WingetRunnable $alias) { return $alias }
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($cmd -and (Test-WingetRunnable $cmd.Source)) { return $cmd.Source }
+    $ap = Get-AppxPackage -Name Microsoft.DesktopAppInstaller -ErrorAction SilentlyContinue |
+        Sort-Object Version -Descending | Select-Object -First 1
+    if ($ap -and $ap.InstallLocation) {
+        $cand = Join-Path $ap.InstallLocation 'winget.exe'
+        if (Test-WingetRunnable $cand) { return $cand }
+    }
+    return $null
+}
+
 function Install-WingetPython {
-    $wg = Get-Command winget.exe -ErrorAction SilentlyContinue
-    if (-not $wg) {
+    $wgExe = Get-WingetExe
+    if (-not $wgExe) {
         Say "winget.exe is not available on this Windows host. Falling back to isolated portable Python install." Yellow
         return (Install-PortablePython)
     }
-    Say "Installing Python 3.12 via winget..." Cyan
-    & winget.exe install -e --id Python.Python.3.12 --silent --accept-source-agreements --accept-package-agreements
+    Say "Installing Python 3.12 via winget ($wgExe)..." Cyan
+    & $wgExe install -e --id Python.Python.3.12 --source winget --scope machine --silent --accept-source-agreements --accept-package-agreements
+    if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne -1978335212) {
+        & $wgExe install -e --id Python.Python.3.12 --source winget --silent --accept-source-agreements --accept-package-agreements
+    }
     # Refresh PATH from registry
     $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
     $found = Get-PythonCandidate
