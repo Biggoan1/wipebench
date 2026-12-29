@@ -75,6 +75,7 @@ catalog/
 /catalog/
 /*.ps1
 !Start-WipeBenchKiosk.ps1
+!install.ps1
 *.live.ps1
 *.patched.ps1
 *.sad

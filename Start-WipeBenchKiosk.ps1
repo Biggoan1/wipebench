@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Launch WipeBench 3.0 Kiosk natively on Windows (PowerShell 5.1, pure ASCII).
+  Launch WipeBench 3.0 Kiosk natively on Windows (Windows PowerShell 5.1 & PowerShell 7+ pwsh, pure ASCII).
 
 .DESCRIPTION
   Runs the exact same WipeBench Kiosk web UI (:8080) as the Linux appliance on Windows:
@@ -40,6 +40,29 @@ function Say([string]$Msg, [string]$Color = 'Gray') {
     Write-Host $Msg -ForegroundColor $Color
 }
 
+function Get-PsHostExe {
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $p = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+        if ($p -and $p.Source) { return $p.Source }
+    }
+    $ps = Get-Command powershell.exe -ErrorAction SilentlyContinue
+    if ($ps -and $ps.Source) { return $ps.Source }
+    $pw = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+    if ($pw -and $pw.Source) { return $pw.Source }
+    return 'powershell.exe'
+}
+
+function Invoke-WebDownload([string]$Uri, [string]$OutFile) {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch { }
+    $iwr = @{ Uri = $Uri; OutFile = $OutFile; TimeoutSec = 120 }
+    if ($PSVersionTable.PSEdition -ne 'Core') {
+        $iwr['UseBasicParsing'] = $true
+    }
+    Invoke-WebRequest @iwr
+}
+
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $pr = New-Object Security.Principal.WindowsPrincipal($id)
@@ -65,7 +88,8 @@ if (-not $NoElevate -and -not (Test-IsAdmin)) {
     if ($SkipWSLCheck)          { $argList += '-SkipWSLCheck' }
     if ($NonInteractive)        { $argList += '-NonInteractive' }
     if ($NoBrowser)             { $argList += '-NoBrowser' }
-    Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList
+    $psExe = Get-PsHostExe
+    Start-Process -FilePath $psExe -Verb RunAs -ArgumentList $argList
     return
 }
 
@@ -110,8 +134,7 @@ function Install-PortablePython {
     Say "Installing isolated portable Python 3.12 into $PortablePyDir ..." Cyan
     New-Item -ItemType Directory -Path $PortablePyDir -Force | Out-Null
     $zipPath = Join-Path $env:TEMP "wipebench-python-embed.zip"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri $PortablePyZipUrl -OutFile $zipPath -UseBasicParsing
+    Invoke-WebDownload -Uri $PortablePyZipUrl -OutFile $zipPath
     Expand-Archive -Path $zipPath -DestinationPath $PortablePyDir -Force
     Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
     # Enable site/sys.path imports in python312._pth

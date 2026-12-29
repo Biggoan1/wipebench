@@ -700,7 +700,7 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         <div id="disk-list">Loading disks…</div>
       </div>
       <div class="card">
-        <h2><span>Build / Sync Options</span><button type="button" class="btn sm" onclick="openCustomBuilder()">Build Custom Payload</button></h2>
+        <h2><span>Build / Sync Options</span><button type="button" class="btn sm" onclick="openCustomBuilder()">Build / Edit Custom Payload</button></h2>
         <div style="display:flex;flex-direction:column;gap:12px">
           <div>
             <div style="color:var(--muted);font-size:13px;margin-bottom:4px">Linux Image Variant</div>
