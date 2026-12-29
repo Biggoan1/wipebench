@@ -10,7 +10,7 @@ Cross-platform web appliance (`station-web.py` on `:8080`, Python 3.10+ stdlib-o
 
 ## Running the Kiosk
 
-- **Windows 11:** Run `powershell -ExecutionPolicy Bypass -File .\Start-WipeBenchKiosk.ps1` from repo root.
+- **Windows 11 (PowerShell 5.1 & `pwsh` 7+):** Run `irm https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.ps1 | iex` for 1-line install + launch (or `.\Start-WipeBenchKiosk.ps1` from repo root).
   - Defaults: `WIPEBENCH_IMAGES=C:\WipeBenchImages`, `WIPEBENCH_BRAND_DIR=C:\WipeBenchImages\branding`, listens on `127.0.0.1:8080`, opens Edge/Chrome `--app` window.
   - Defaults active tab to **Tab 2 (Build Stick)**; hides Linux-only Network tab.
 - **Linux Kiosk Appliance:** Runs under `systemd` (`kiosk/systemd/wipebench-station.service`) on `0.0.0.0:8080` with `WIPEBENCH_IMAGES=/srv/wipebench/images` and `WIPEBENCH_BRAND_DIR=/etc/wipebench-kiosk`.

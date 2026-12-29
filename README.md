@@ -29,7 +29,7 @@ WipeBench 3.0 turns any USB NVMe/SSD into a self-contained field wipe & reimage 
   - **Configurable Overwrite Policy:** `nwipe` fallback supporting NIST 800-88 Clear (zero/one/PRNG), DoD 5220.22-M (3-pass / 7-pass), RCMP TSSIT OPS-II, and Gutmann (35-pass), with 65× 1 MB read-back verification and CSV/certificate logging.
   - **Auto-Shutdown:** Completed auto-mode wipes sync and power off after a 5-second cancellable countdown.
 - **Runs the Same Kiosk UI on Windows & Linux:**
-  - **Windows:** Run `powershell -ExecutionPolicy Bypass -File .\Start-WipeBenchKiosk.ps1`. Auto-detects Python 3.10+ (offers `winget` install/upgrade or isolated portable bin install in `bin\python\`), optionally offers WSL2 install, self-elevates, and opens Edge/Chrome in `--app` Kiosk mode.
+  - **Windows:** One-line automatic install & launch (works in both **Windows PowerShell 5.1** and **PowerShell 7 `pwsh`**): `irm https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.ps1 | iex` (installs to `C:\WipeBench`, creates the Desktop shortcut, sets up Python 3.10+ via `winget` or portable `bin\python\`, optionally offers WSL2, self-elevates, and opens Edge/Chrome in `--app` Kiosk mode).
   - **Linux:** Dedicated Kiosk appliance (`systemd` + Chromium kiosk) or live USB boot (`WipeBench 2.0 - Live Kiosk`).
 - **1-Click OS Image Downloads (No Linux Box Required):**
   - **Linux OS Image:** Download the latest clean, generic `linux-part.img` + pure-GRUB `efi/` directly from GitHub Releases (SHA-256 verified), OR build locally via WSL2 / Linux (`tools/build-linux-image.sh`).
@@ -60,12 +60,14 @@ WipeBench 3.0 turns any USB NVMe/SSD into a self-contained field wipe & reimage 
 
 ## Quick Start (Windows)
 
-1. Clone or download this repository on Windows 11 (Administrator account).
-2. Run PowerShell:
+Works in both **Windows PowerShell 5.1 (`powershell.exe`)** and **PowerShell 7+ (`pwsh.exe`)**.
+
+1. **One-line automatic install & launch** (installs/updates `C:\WipeBench`, creates the **WipeBench Kiosk** Desktop shortcut, bootstraps Python 3.10+, and opens the Kiosk UI):
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\Start-WipeBenchKiosk.ps1
+   irm https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.ps1 | iex
    ```
-3. In the Kiosk UI (**Tab 2: Build Stick**):
+   *(Or if you already cloned the repo locally, run `.\Start-WipeBenchKiosk.ps1`.)*
+2. In the Kiosk UI (**Tab 2: Build Stick**):
    - Click **Download Latest** in **Linux OS Image** (fetches verified `linux-part.img` + `efi/` from GitHub Releases — or click **Build via WSL2** to build locally).
    - Click **Download Latest** in **Windows 11 Image** (fetches official Microsoft Business ESD and exports `install.wim`).
 4. (Optional) In **Tab 3: Drivers**, search & download Dell, HP, Lenovo, Microsoft Surface, or Panasonic packs, or import custom vendors, then click **Rebuild .generic**.
@@ -87,7 +89,8 @@ WipeBench 3.0 turns any USB NVMe/SSD into a self-contained field wipe & reimage 
 ## Repository Layout
 
 ```text
-Start-WipeBenchKiosk.ps1   Windows Kiosk launcher (Python winget/bin + optional WSL2 + browser --app)
+install.ps1                One-line Windows installer ('irm .../install.ps1 | iex', PS 5.1 + pwsh)
+Start-WipeBenchKiosk.ps1   Windows Kiosk launcher (PS 5.1 + pwsh, Python winget/bin, optional WSL2)
 config/
   vendors.json             Built-in vendor registry (Dell, HP, Lenovo, Microsoft, Panasonic)
   match-rules.json         Declarative wildcard driver pack match rules

@@ -52,7 +52,7 @@ Quick field guide for wiping and reimaging laptops/desktops with WipeBench 3.0 (
 
 Every WipeBench stick carries its PowerShell tooling under `WIPEBENCHNTFS\Tools\` (or run the full **WipeBench 3.0 Kiosk** on Windows via `Start-WipeBenchKiosk.ps1`):
 
-- **Windows Kiosk UI:** Run `powershell -ExecutionPolicy Bypass -File .\Start-WipeBenchKiosk.ps1` from a WipeBench checkout to upgrade sticks in place (preserving `Evidence\`), refresh `install.wim` from Microsoft, download new HP/Lenovo/Dell/Surface/Panasonic drivers, or update organization branding.
+- **Windows Kiosk UI (PS 5.1 & `pwsh` 7+):** Install & launch on any Windows 11 PC in one command with `irm https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.ps1 | iex` (or run `.\Start-WipeBenchKiosk.ps1` from an existing checkout) to upgrade sticks in place (preserving `Evidence\`), refresh `install.wim` from Microsoft, download new HP/Lenovo/Dell/Surface/Panasonic drivers, or update organization branding.
 - **Exporting Wipe Logs:** Plug a regular FAT32/exFAT/NTFS flash drive into a Kiosk and open **Tab 5 → Export Logs & Certificates to USB**.
 
 ![WipeBench Kiosk — Build and Upgrade USB Sticks](docs/images/kiosk-build-stick.png)

@@ -20,12 +20,14 @@ The same `kiosk/station-web.py` application also runs natively on **Windows 11**
 
 ## 2. Setting Up a Windows Builder / Kiosk
 
-1. Clone the repository to your Windows 11 workstation (e.g. `C:\WipeBench`).
-2. Launch PowerShell (normal or elevated — the script self-elevates):
+All Windows scripts are pure ASCII and work in both **Windows PowerShell 5.1 (`powershell.exe`)** and **PowerShell 7+ (`pwsh.exe`)**.
+
+1. **One-line automatic install & launch** (clones or downloads into `C:\WipeBench`, creates the **WipeBench Kiosk** Desktop shortcut, self-elevates, and launches the Kiosk):
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\Start-WipeBenchKiosk.ps1
+   irm https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.ps1 | iex
    ```
-3. **First-run wizard:**
+   *(To launch from an existing checkout instead, run `.\Start-WipeBenchKiosk.ps1`.)*
+2. **First-run wizard:**
    - **Python 3.10+:** If missing or older, choose `[1]` to install/upgrade Python 3.12 via `winget`, OR `[2]` for an isolated portable Python install inside `<RepoRoot>\bin\python\` (zero system changes).
    - **WSL2 (optional):** Only required if you want to build custom Debian 13 Linux images locally (`tools/build-linux-image.sh`). If you plan to download prebuilt clean images from GitHub Releases, skip WSL2.
 4. **Master image directory:** Defaults to `C:\WipeBenchImages` (override with `-ImageRoot D:\WipeBenchImages`).
@@ -97,7 +99,7 @@ WipeBench Linux images (`linux-part.img`) remain 100% generic, and **Tab 2 defau
 ## 6. Wipe Policy & Custom Payloads
 
 - **Wipe Method Policy (Tab 5):** Choose **Firmware Purge First → Overwrite Fallback** (recommended) or **Always Overwrite**, select the overwrite algorithm (`zero`, `one`, `random`, `dodshort`, `dod`, `ops2`, `gutmann`), and choose verification (`last`, `all`, `off`).
-- **Multi-Payload Custom Payload Builder (Tab 2 → Build Custom Payload & Custom Payload Dropdown):**
+- **Multi-Payload Custom Payload Builder (Tab 2 → Build / Edit Custom Payload & Custom Payload Dropdown):**
   - Store multiple named AES-256-CBC (PBKDF2-SHA256 200k) encrypted payloads (`CustomPayload.tar.gz.enc` + `CustomPayloads/<name>.tar.gz.enc`) and select any of them from the **Custom Payload** dropdown on Tab 2.
   - Unlock & edit any existing sealed payload in place (or rename to save a copy), install **Win32-OpenSSH Server (`sshd`)** + multi-key **Fleet SSH Public Keys** (`administrators_authorized_keys`), pick quick Winget apps + arbitrary extra Winget IDs, set Wi-Fi XML, edition-matched Windows activation keys, OOBE/local admin, and remote bootstrap scripts. Passphrase is verified before any disk is wiped and decrypted directly onto `P3` (zero plaintext on the Kiosk SSD).
 

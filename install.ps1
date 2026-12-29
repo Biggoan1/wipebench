@@ -1,0 +1,159 @@
+<#
+.SYNOPSIS
+  One-line Windows installer and launcher for WipeBench 3.0 Kiosk.
+
+.DESCRIPTION
+  Compatible with both Windows PowerShell 5.1 (powershell.exe) and PowerShell 7+ (pwsh.exe).
+  Designed to run directly via:
+    irm https://raw.githubusercontent.com/Biggoan1/wipebench/main/install.ps1 | iex
+
+  What it does:
+    1. Self-elevates to Administrator using your current PowerShell host (pwsh or powershell).
+    2. Clones (or updates) https://github.com/Biggoan1/wipebench into C:\WipeBench
+       (override via $env:WIPEBENCH_DIR; falls back to GitHub ZIP download if git is absent).
+    3. Creates a Public Desktop shortcut ("WipeBench Kiosk").
+    4. Launches Start-WipeBenchKiosk.ps1 (Python 3.10+ via winget or portable bin, optional WSL2,
+       and opens the Kiosk UI in Edge/Chrome).
+#>
+[CmdletBinding()]
+param(
+    [string]$InstallDir = $(if ($env:WIPEBENCH_DIR) { $env:WIPEBENCH_DIR } else { "C:\WipeBench" }),
+    [string]$ImageRoot  = $(if ($env:WIPEBENCH_IMAGES) { $env:WIPEBENCH_IMAGES } else { "C:\WipeBenchImages" }),
+    [string]$Branch     = "main",
+    [switch]$NoLaunch,
+    [switch]$NoElevate
+)
+
+$ErrorActionPreference = 'Stop'
+$RepoUrl = "https://github.com/Biggoan1/wipebench.git"
+$ZipUrl  = "https://github.com/Biggoan1/wipebench/archive/refs/heads/$Branch.zip"
+$RawSelf = "https://raw.githubusercontent.com/Biggoan1/wipebench/$Branch/install.ps1"
+
+function Say([string]$Msg, [string]$Color = 'Gray') {
+    Write-Host $Msg -ForegroundColor $Color
+}
+
+function Get-PsHostExe {
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $p = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+        if ($p -and $p.Source) { return $p.Source }
+    }
+    $ps = Get-Command powershell.exe -ErrorAction SilentlyContinue
+    if ($ps -and $ps.Source) { return $ps.Source }
+    $pw = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+    if ($pw -and $pw.Source) { return $pw.Source }
+    return 'powershell.exe'
+}
+
+function Invoke-WebDownload([string]$Uri, [string]$OutFile) {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch { }
+    $iwr = @{ Uri = $Uri; OutFile = $OutFile; TimeoutSec = 120 }
+    if ($PSVersionTable.PSEdition -ne 'Core') {
+        $iwr['UseBasicParsing'] = $true
+    }
+    Invoke-WebRequest @iwr
+}
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $pr = New-Object Security.Principal.WindowsPrincipal($id)
+    return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+Say "======================================================================" Cyan
+Say "   WIPEBENCH 3.0 WINDOWS INSTALLER (PowerShell $($PSVersionTable.PSVersion))" Cyan
+Say "======================================================================" Cyan
+
+# 1. Self-elevate cleanly (supports both file execution and 'irm ... | iex' piped execution)
+if (-not $NoElevate -and -not (Test-IsAdmin)) {
+    $psExe = Get-PsHostExe
+    $scriptFile = $PSCommandPath
+    if (-not $scriptFile -or -not (Test-Path $scriptFile)) {
+        $scriptFile = Join-Path $env:TEMP "wipebench-install.ps1"
+        Say "Downloading installer script for elevated launch..." Yellow
+        Invoke-WebDownload -Uri $RawSelf -OutFile $scriptFile
+    }
+    Say "Requesting Administrator elevation via $(Split-Path $psExe -Leaf)..." Yellow
+    $argList = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$scriptFile`"",
+        '-InstallDir', "`"$InstallDir`"",
+        '-ImageRoot', "`"$ImageRoot`"",
+        '-Branch', "`"$Branch`""
+    )
+    if ($NoLaunch) { $argList += '-NoLaunch' }
+    Start-Process -FilePath $psExe -Verb RunAs -ArgumentList $argList
+    return
+}
+
+# 2. Clone or update WipeBench repository (git if installed, else GitHub ZIP archive)
+$git = Get-Command git.exe -ErrorAction SilentlyContinue
+if ($git -and (Test-Path (Join-Path $InstallDir ".git"))) {
+    Say "Updating existing WipeBench checkout in $InstallDir ..." Cyan
+    Push-Location $InstallDir
+    try {
+        & git.exe fetch origin $Branch
+        & git.exe checkout $Branch
+        & git.exe pull --ff-only origin $Branch
+    } finally {
+        Pop-Location
+    }
+} elseif ($git -and -not (Test-Path $InstallDir)) {
+    Say "Cloning WipeBench into $InstallDir ..." Cyan
+    & git.exe clone --branch $Branch $RepoUrl $InstallDir
+} else {
+    Say "Downloading WipeBench ($Branch) ZIP archive from GitHub..." Cyan
+    $tmpZip = Join-Path $env:TEMP "wipebench-$Branch.zip"
+    $tmpDir = Join-Path $env:TEMP "wipebench-extract-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    try {
+        Invoke-WebDownload -Uri $ZipUrl -OutFile $tmpZip
+        Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+        $inner = Get-ChildItem -Path $tmpDir -Directory | Select-Object -First 1
+        if (-not $inner) { throw "Downloaded WipeBench archive was empty." }
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        # Mirror repo files while preserving any local bin\python\ portable runtime
+        $rc = Start-Process -FilePath 'robocopy.exe' -ArgumentList @(
+            "`"$($inner.FullName)`"", "`"$InstallDir`"", '/E', '/R:2', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS'
+        ) -NoNewWindow -Wait -PassThru
+        if ($rc.ExitCode -ge 8) { throw "robocopy failed with exit code $($rc.ExitCode)" }
+    } finally {
+        Remove-Item $tmpZip, $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$launcher = Join-Path $InstallDir "Start-WipeBenchKiosk.ps1"
+if (-not (Test-Path $launcher)) {
+    throw "Install failed: $launcher not found after download."
+}
+Say "[OK] WipeBench installed at $InstallDir" Green
+
+# 3. Create Public Desktop shortcut ("WipeBench Kiosk") using pwsh if available, else powershell.exe
+try {
+    $desktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
+    if (-not $desktop -or -not (Test-Path $desktop)) {
+        $desktop = [Environment]::GetFolderPath('Desktop')
+    }
+    $lnkPath = Join-Path $desktop "WipeBench Kiosk.lnk"
+    $shortcutPs = (Get-Command pwsh.exe -ErrorAction SilentlyContinue).Source
+    if (-not $shortcutPs) {
+        $shortcutPs = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    }
+    $wsh = New-Object -ComObject WScript.Shell
+    $sc = $wsh.CreateShortcut($lnkPath)
+    $sc.TargetPath = $shortcutPs
+    $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$launcher`" -ImageRoot `"$ImageRoot`""
+    $sc.WorkingDirectory = $InstallDir
+    $sc.Description = "Launch WipeBench 3.0 Kiosk UI"
+    $sc.IconLocation = "$env:SystemRoot\System32\imageres.dll,30"
+    $sc.Save()
+    Say "[OK] Desktop shortcut created: $lnkPath" Green
+} catch {
+    Say "[WARN] Could not create Desktop shortcut: $($_.Exception.Message)" Yellow
+}
+
+# 4. Launch WipeBench Kiosk (handles Python 3.10+, optional WSL2, and opens browser)
+if (-not $NoLaunch) {
+    Say "Launching WipeBench 3.0 Kiosk..." Cyan
+    & $launcher -ImageRoot $ImageRoot
+}
