@@ -40,16 +40,24 @@ function Say([string]$Msg, [string]$Color = 'Gray') {
     Write-Host $Msg -ForegroundColor $Color
 }
 
+function Test-PsRunnable([string]$ExePath) {
+    if (-not $ExePath -or -not (Test-Path $ExePath)) { return $false }
+    try {
+        $null = & $ExePath -NoProfile -Command 'exit 0' 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch { return $false }
+}
+
 function Get-PsHostExe {
-    # Prefer machine-wide PowerShell 7 MSI (never per-user AppData/WindowsApps MSIX, which breaks across UAC profiles)
+    # 1. Machine-wide PowerShell 7 (MSI or system ZIP in Program Files\PowerShell\7)
     $sysPwsh = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
     if (Test-Path $sysPwsh) { return $sysPwsh }
-    if ($PSVersionTable.PSEdition -eq 'Core') {
-        $p = Get-Command pwsh.exe -ErrorAction SilentlyContinue
-        if ($p -and $p.Source -and ($p.Source -notlike '*\AppData\*') -and ($p.Source -notlike '*\WindowsApps\*')) {
-            return $p.Source
-        }
-    }
+    # 2. Current user's PowerShell 7 (supports PowerShell 7.7+ MSIX App Execution Alias)
+    $pw = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+    if ($pw -and $pw.Source -and (Test-PsRunnable $pw.Source)) { return $pw.Source }
+    $alias = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe'
+    if (Test-PsRunnable $alias) { return $alias }
+    # 3. Built-in Windows PowerShell 5.1 fallback
     $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     if (Test-Path $winPs) { return $winPs }
     return 'powershell.exe'
@@ -77,12 +85,14 @@ if (-not (Test-Path $KioskPy)) {
 }
 
 Say "======================================================================" Cyan
-Say "   WIPEBENCH 3.0 KIOSK LAUNCHER (Windows)" Cyan
+Say "   WIPEBENCH 3.0 KIOSK LAUNCHER (PowerShell $($PSVersionTable.PSVersion))" Cyan
 Say "======================================================================" Cyan
 
-# 1. Self-elevate unless -NoElevate was passed
-if (-not $NoElevate -and -not (Test-IsAdmin)) {
-    Say "Requesting Administrator elevation (needed for USB partitioning, raw Linux flash, and DISM)..." Yellow
+# 1. Self-elevate unless -NoElevate was passed, and automatically hand off from 5.1 to PowerShell 7 (pwsh.exe) when installed
+$psExe = Get-PsHostExe
+$wantPwshHandoff = ($PSVersionTable.PSEdition -ne 'Core') -and ($psExe -like '*pwsh.exe')
+$needElevate = (-not $NoElevate) -and (-not (Test-IsAdmin))
+if ($needElevate -or $wantPwshHandoff) {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
                  '-ImageRoot', "`"$ImageRoot`"", '-Port', $Port, '-ListenHost', $ListenHost)
     if ($InstallPythonWinget)   { $argList += '-InstallPythonWinget' }
@@ -91,8 +101,23 @@ if (-not $NoElevate -and -not (Test-IsAdmin)) {
     if ($SkipWSLCheck)          { $argList += '-SkipWSLCheck' }
     if ($NonInteractive)        { $argList += '-NonInteractive' }
     if ($NoBrowser)             { $argList += '-NoBrowser' }
-    $psExe = Get-PsHostExe
-    Start-Process -FilePath $psExe -Verb RunAs -ArgumentList $argList
+    if ($NoElevate)             { $argList += '-NoElevate' }
+    if ($needElevate) {
+        Say "Requesting Administrator elevation via $(Split-Path $psExe -Leaf) (needed for USB partitioning, raw Linux flash, and DISM)..." Yellow
+        Start-Process -FilePath $psExe -Verb RunAs -ArgumentList $argList
+    } else {
+        Say "Launching in PowerShell 7 ($psExe)..." Cyan
+        $rawArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
+                     '-ImageRoot', $ImageRoot, '-Port', "$Port", '-ListenHost', $ListenHost)
+        if ($InstallPythonWinget)   { $rawArgs += '-InstallPythonWinget' }
+        if ($InstallPythonPortable) { $rawArgs += '-InstallPythonPortable' }
+        if ($InstallWSL)            { $rawArgs += '-InstallWSL' }
+        if ($SkipWSLCheck)          { $rawArgs += '-SkipWSLCheck' }
+        if ($NonInteractive)        { $rawArgs += '-NonInteractive' }
+        if ($NoBrowser)             { $rawArgs += '-NoBrowser' }
+        if ($NoElevate)             { $rawArgs += '-NoElevate' }
+        & $psExe @rawArgs
+    }
     return
 }
 
