@@ -31,6 +31,28 @@ else
   SCALE="1"
 fi
 
+# Disable Chrome password manager & autofill prompts in the kiosk profile
+CHROME_DIR="/home/john/.config/wipebench-chrome"
+mkdir -p "$CHROME_DIR/Default"
+python3 - "$CHROME_DIR/Default/Preferences" <<'PY' 2>/dev/null || true
+import json, os, sys
+p = sys.argv[1]
+try:
+    d = json.load(open(p, "r", encoding="utf-8")) if os.path.isfile(p) else {}
+except Exception:
+    d = {}
+d["credentials_enable_service"] = False
+d["credentials_enable_autosignin"] = False
+prof = d.setdefault("profile", {})
+prof["password_manager_enabled"] = False
+af = d.setdefault("autofill", {})
+af["enabled"] = False
+af["profile_enabled"] = False
+af["credit_card_enabled"] = False
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(d, f)
+PY
+
 SWAY_CFG="$XDG_RUNTIME_DIR/wipebench-sway.conf"
 cat > "$SWAY_CFG" <<EOF
 # WipeBench Kiosk — Auto-Scaled Full-Screen Kiosk (detected width=${NATIVE_W}px -> scale ${SCALE})
@@ -45,7 +67,7 @@ for_window [app_id="WipeBenchPortal"] floating enable, border normal 2, resize s
 for_window [class="WipeBenchPortal"] floating enable, border normal 2, resize set 960 640, move position center
 bindsym Mod1+F4 kill
 
-exec google-chrome-stable --ozone-platform=wayland --kiosk --start-fullscreen --no-first-run --noerrdialogs --disable-infobars --disable-session-crashed-bubble --disable-features=TranslateUI --overscroll-history-navigation=0 --user-data-dir=/home/john/.config/wipebench-chrome http://127.0.0.1:8080
+exec google-chrome-stable --ozone-platform=wayland --kiosk --start-fullscreen --no-first-run --noerrdialogs --disable-infobars --disable-session-crashed-bubble --disable-features=TranslateUI,PasswordManagerOnboarding --password-store=basic --overscroll-history-navigation=0 --user-data-dir=${CHROME_DIR} http://127.0.0.1:8080
 EOF
 
 for i in $(seq 1 20); do

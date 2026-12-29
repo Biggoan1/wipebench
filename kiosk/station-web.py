@@ -597,6 +597,7 @@ input[type=text], input[type=password], select {
   background: var(--input-bg); color: var(--text); border: 1px solid var(--border);
   border-radius: 8px; padding: 11px 13px; font-size: 15px; min-height: 46px;
 }
+.secret-masked { -webkit-text-security: disc; }
 label.chk { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; cursor: pointer; padding: 6px 10px; background: var(--panel2); border-radius: 8px; border: 1px solid var(--border); }
 input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
 .disk-item, .wifi-item {
@@ -843,8 +844,8 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
         <div style="display:flex;flex-direction:column;gap:10px">
           <input type="text" id="w-ssid" data-osk="1" placeholder="Wi-Fi Network Name (SSID)">
           <div class="row">
-            <input type="password" id="w-pass" data-osk="1" placeholder="Wi-Fi Password (leave blank if Open)" style="flex:1">
-            <button class="btn sm" onclick="const e=document.getElementById('w-pass');e.type=e.type==='password'?'text':'password'">Show</button>
+            <input type="text" class="secret-masked" id="w-pass" data-osk="1" placeholder="Wi-Fi Password (leave blank if Open)" style="flex:1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true">
+            <button type="button" class="btn sm" onclick="toggleSecret('w-pass', this)">Show</button>
           </div>
           <div class="row">
             <button class="btn primary" style="flex:1" id="btn-wconn" onclick="connectWifi()">Connect &amp; Save Wi-Fi</button>
@@ -1040,8 +1041,8 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       <div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Wi-Fi Passphrase (blank = Open)</div>
         <div class="row" style="flex-wrap:nowrap">
-          <input type="password" id="cb-wifi-pass" data-osk="1" placeholder="WPA2/WPA3 password" style="flex:1;min-width:0">
-          <button type="button" class="btn sm" onclick="const e=document.getElementById('cb-wifi-pass');e.type=e.type==='password'?'text':'password'">Show</button>
+          <input type="text" class="secret-masked" id="cb-wifi-pass" data-osk="1" placeholder="WPA2/WPA3 password" style="flex:1;min-width:0" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true">
+          <button type="button" class="btn sm" onclick="toggleSecret('cb-wifi-pass', this)">Show</button>
         </div>
       </div>
     </div>
@@ -1076,8 +1077,8 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       <div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:3px">Local Admin Password (optional)</div>
         <div class="row" style="flex-wrap:nowrap">
-          <input type="password" id="cb-user-pass" data-osk="1" placeholder="Account password" style="flex:1;min-width:0">
-          <button type="button" class="btn sm" onclick="const e=document.getElementById('cb-user-pass');e.type=e.type==='password'?'text':'password'">Show</button>
+          <input type="text" class="secret-masked" id="cb-user-pass" data-osk="1" placeholder="Account password" style="flex:1;min-width:0" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true">
+          <button type="button" class="btn sm" onclick="toggleSecret('cb-user-pass', this)">Show</button>
         </div>
       </div>
       <div>
@@ -1141,10 +1142,10 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       <div style="font-size:13px;font-weight:700;margin-bottom:6px">Encryption Passphrase (required to unlock when building sticks)</div>
       <div class="grid2" style="gap:8px">
         <div class="row" style="flex-wrap:nowrap">
-          <input type="password" id="cb-enc-p1" data-osk="1" placeholder="Passphrase (min 4 chars)" style="flex:1;min-width:0" autocomplete="new-password">
-          <button type="button" class="btn sm" onclick="const e=document.getElementById('cb-enc-p1');e.type=e.type==='password'?'text':'password'">Show</button>
+          <input type="text" class="secret-masked" id="cb-enc-p1" data-osk="1" placeholder="Passphrase (min 4 chars)" style="flex:1;min-width:0" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true">
+          <button type="button" class="btn sm" onclick="toggleSecret('cb-enc-p1', this)">Show</button>
         </div>
-        <input type="password" id="cb-enc-p2" data-osk="1" placeholder="Confirm passphrase" style="width:100%" autocomplete="new-password">
+        <input type="text" class="secret-masked" id="cb-enc-p2" data-osk="1" placeholder="Confirm passphrase" style="width:100%" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true">
       </div>
     </div>
 
@@ -1218,8 +1219,8 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--amber); }
       Enter the passphrase to decrypt the AES-256 custom payload directly onto the USB stick. Verified before any disk changes.
     </div>
     <div class="row" style="margin-bottom:10px">
-      <input type="password" id="cp-pass" data-osk="1" placeholder="Custom payload passphrase" style="flex:1" autocomplete="off">
-      <button type="button" class="btn sm" onclick="const e=document.getElementById('cp-pass');e.type=e.type==='password'?'text':'password'">Show</button>
+      <input type="text" class="secret-masked" id="cp-pass" data-osk="1" placeholder="Custom payload passphrase" style="flex:1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true">
+      <button type="button" class="btn sm" id="cp-show-btn" onclick="toggleSecret('cp-pass', this)">Show</button>
     </div>
     <div id="cp-err" style="min-height:20px;margin-bottom:10px;font-size:13px"></div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
@@ -1280,6 +1281,13 @@ async function openLicenseModal(){
 function closeLicenseModal(){
   const m = document.getElementById('license-modal');
   if (m) m.style.display = 'none';
+}
+
+function toggleSecret(id, btn){
+  const e = document.getElementById(id);
+  if (!e) return;
+  const masked = e.classList.toggle('secret-masked');
+  if (btn) btn.textContent = masked ? 'Show' : 'Hide';
 }
 
 function showTab(id, btn){
@@ -1636,7 +1644,9 @@ function promptCustomPassphrase(payloadId){
     const inp = document.getElementById('cp-pass');
     const err = document.getElementById('cp-err');
     inp.value = '';
-    inp.type = 'password';
+    inp.classList.add('secret-masked');
+    const sb = document.getElementById('cp-show-btn');
+    if (sb) sb.textContent = 'Show';
     err.innerHTML = '';
     document.getElementById('cp-ok').disabled = false;
     modal.style.display = 'flex';
